@@ -22,6 +22,171 @@ implementation is to be added.
    cell centres.
 5. The **unknown frontier** is computed lazily, only when the front end asks for it.
 
+## Code flow
+
+Three diagrams, from the outside in, each followed by a table with the details.
+Line numbers are for `coast_cpu/src/voxel_grid.cpp`; the copy in `coast_gpu/` has one more line
+before each function. Percentages are the CPU profile of `update_from_scan` on
+`bench_open.cvms` (37.3 ms per scan, `perf`, December 2026).
+
+### 1. From the LiDAR to the map
+
+```mermaid
+flowchart TD
+    subgraph SENSOR["Sensor side: separate processes"]
+        LIDAR["Livox Mid-360<br/>about 20k points every 100 ms, over UDP"]
+        DRV["livox_ros_driver2<br/>started by launch/mid360_pointcloud.launch.py"]
+        LIDAR --> DRV
+    end
+
+    subgraph LIVE["live/voxelmap_live.cpp: ROS 2 node, one thread"]
+        CB["on_scan(msg)<br/>called once per PointCloud2 message"]
+        PRE["Preprocess, about 0.4 ms<br/>drop non-finite and out-of-range points<br/>(Livox no-return points are 0,0,0)<br/>sensor FLU to body FRD to world NED with the static pose"]
+        UFS1["update_from_scan(origin_, hits_) on grid_<br/>timed: the number being optimised"]
+        WR["ScanWriter.write(origin, hits)<br/>only when record_path is set, not timed"]
+        CB --> PRE
+        PRE -- "origin_: sensor position, NED<br/>hits_: about 18k returns, NED, metres" --> UFS1
+        PRE -.-> WR
+    end
+
+    subgraph REPLAY["bench/bench_cpu.cpp and bench_gpu.cpp"]
+        CVMS[".cvms recording in results/"]
+        LOAD["common::load_scans(path)<br/>all scans into memory before timing"]
+        LOOP["common::replay_main of Grid<br/>common/replay_bench.hpp<br/>times each call, then stats, CSV, map dump"]
+        UFS2["update_from_scan(origin, hits)"]
+        CVMS --> LOAD --> LOOP --> UFS2
+    end
+
+    DRV -- "sensor_msgs/PointCloud2 on /livox/lidar<br/>float32 x, y, z in the sensor frame" --> CB
+    WR -.-> CVMS
+    UFS1 --> STATE
+    UFS2 --> STATE
+    STATE["SparseVoxelGrid state<br/>free, occupied raw, occupied inflated,<br/>inflated boxes, heat, KD-tree"]
+    STATE --> FE["COAST front end, not in this repo<br/>A* search, safe flight corridors, smoother<br/>see diagram 3"]
+```
+
+On the vehicle the same work is split across COAST's nodes: roscopter's `lidar_preprocessor` does
+the preprocessing, and `minimum_snap_manager::lidar_cb` calls `update_from_scan`, on the single
+thread it shares with the 10 Hz replan and the 50 Hz setpoint dispatch.
+
+### 2. Inside `update_from_scan`
+
+Every box is a loop or function in `voxel_grid.cpp`; the text under each one is what it reads and
+writes. Member variables end in `_`.
+
+```mermaid
+flowchart TD
+    IN["update_from_scan(sensor_origin, hits), line 14<br/>in: sensor position and about 18k returns, NED"]
+    RESET["Per-scan reset<br/>last_sensor_origin_ = sensor_origin<br/>changed_cells_.clear()"]
+    IN --> RESET
+
+    subgraph STEP1["Step 1: free space along every beam. 18 percent, 6.8 ms"]
+        L1["Loop over hits, lines 37 to 46<br/>beam longer than map_window_radius_ (15 m)?<br/>then end it at the window edge"]
+        RC["raycast_mark_free(origin, endpoint), line 221<br/>Amanatides-Woo walk, one voxel at a time<br/>from the sensor cell up to, not including, the return cell"]
+        RCW["For every voxel the beam passes through:<br/>free_voxels_.insert(cell), new cells go to changed_cells_<br/>occupied_voxels_raw_.erase(cell), if it was there: occupied_dirty_ = true"]
+        L1 --> RC --> RCW
+    end
+
+    subgraph STEP2["Step 2: returns are occupied. 1.8 percent, 0.7 ms"]
+        L2["Loop over hits, lines 65 to 110<br/>skip returns beyond the window<br/>idx = to_index(hit)"]
+        S2W["free_voxels_.erase(idx): a return beats a beam that grazed the cell<br/>occupied_voxels_raw_.insert(idx), if new: occupied_dirty_ = true<br/>depth fill behind the return: off, occupancy_thickness is 0"]
+        L2 --> S2W
+    end
+
+    RESET --> L1
+    RCW -- "all beams finished first" --> L2
+
+    PQ{"10th scan since the last prune?<br/>lines 113 to 117"}
+    PR["prune_to_window(origin), line 141. About 0 percent<br/>erase free and occupied cells more than 15 m from the sensor<br/>sets occupied_dirty_ if any occupied cell goes"]
+    S2W --> PQ
+    PQ -- yes --> PR
+    PQ -- no --> DQ
+    PR --> DQ
+
+    DQ{"occupied_dirty_?<br/>line 132. True on almost every scan:<br/>beams clear occupied cells and returns re-add them"}
+    DQ -- no --> OUT
+    DQ -- yes --> INF
+
+    subgraph REBUILD["rebuild_derived_from_occupied(), line 155. 78 percent, 29 ms"]
+        INF["4a Inflation, lines 161 to 172. 9 percent, 3.4 ms<br/>for each occupied raw cell: box of plus or minus (half voxel + 0.79 m)<br/>= 5x5x5 cells into occupied_voxels_inflated_<br/>its box corners into continuous_inflated_bounds_"]
+        HEAT["4b Heat field, lines 183 to 216. 63 percent, 23.5 ms<br/>for each occupied raw cell: 9x9x9 cell box (inflation + 1.0 m heat radius)<br/>skip cells found in occupied_voxels_inflated_<br/>d = distance from the obstacle centre - (half voxel + inflation)<br/>heat_[cell] = max(current, 1 - d / heat_radius)"]
+        KD["4c rebuild_kdtree(), line 429. 5.6 percent, 2.1 ms<br/>centres of all inflated cells into inflated_centers_<br/>nanoflann KD-tree built over them into kdtree_"]
+        INF -- "inflation loop finishes first" --> HEAT
+        HEAT --> KD
+    end
+
+    KD --> OUT
+    OUT["frontier_dirty_ = true, line 138<br/>the unknown frontier is only computed if someone asks for it"]
+```
+
+What each step needs from the ones before it (the ordering the CPU code relies on):
+
+| Step | Reads | Writes | Needs finished first |
+|---|---|---|---|
+| 1 raycast | `hits`, `free_voxels_`, `occupied_voxels_raw_` | `free_voxels_`, `occupied_voxels_raw_` (erase), `changed_cells_`, `occupied_dirty_` | nothing |
+| 2 mark returns | `hits` | `free_voxels_` (erase), `occupied_voxels_raw_` (insert), `changed_cells_`, `occupied_dirty_` | all of step 1, so a return always wins over a beam through the same cell |
+| 3 prune | `free_voxels_`, `occupied_voxels_raw_`, sensor position | both sets (erase), `occupied_dirty_` | steps 1 and 2 |
+| 4a inflation | `occupied_voxels_raw_` | `occupied_voxels_inflated_`, `continuous_inflated_bounds_` | the final occupied set of this scan |
+| 4b heat | `occupied_voxels_raw_`, `occupied_voxels_inflated_` | `heat_` (combined with max) | all of 4a: heat skips inflated cells |
+| 4c KD-tree | `occupied_voxels_inflated_` | `inflated_centers_`, `kdtree_` | all of 4a |
+
+### 3. Who reads the map, and why
+
+`update_from_scan` writes the map; COAST's planner then reads it between scans through these
+functions. Any implementation that replaces `SparseVoxelGrid` in COAST has to keep providing them.
+
+```mermaid
+flowchart LR
+    subgraph STATE["Map state left by update_from_scan"]
+        FV["free_voxels_<br/>measured-empty cells"]
+        OR["occupied_voxels_raw_<br/>cells with a return"]
+        OI["occupied_voxels_inflated_<br/>obstacles grown by the drone size"]
+        CIB["continuous_inflated_bounds_<br/>one box per occupied cell"]
+        HT["heat_<br/>cost near obstacles"]
+        KDT["kdtree_ over inflated_centers_"]
+        CC["changed_cells_"]
+    end
+
+    subgraph QUERIES["Query functions, read-only"]
+        Q1["is_free, get_free, is_unknown"]
+        Q2["is_occupied_inflated, get_occupied_inflated"]
+        Q3["heat_at, get_heat"]
+        Q4["get_continuous_inflated_bounds"]
+        Q5["is_occupied_radius, get_obstacles_in_radius,<br/>nearest_obstacle_distance"]
+        Q6["get_occupied_raw"]
+        Q7["get_unknown_frontier, lazy:<br/>runs compute_unknown_frontier() at line 277<br/>only when dirty and asked"]
+    end
+
+    FV --> Q1
+    OR --> Q1
+    OI --> Q2
+    HT --> Q3
+    CIB --> Q4
+    KDT --> Q5
+    OR --> Q6
+    FV --> Q7
+    OR --> Q7
+    CC --> Q7
+
+    Q1 --> FEND["front_end.cpp<br/>free and unknown space for the search<br/>and the corridors"]
+    Q2 --> FEND
+    Q2 --> ASTAR["astar_sfc.cpp<br/>A* path search"]
+    Q3 --> ASTAR
+    Q4 --> FEND
+    Q5 --> SFC["front_end.cpp, dynamic_sfc.cpp<br/>obstacles near a point,<br/>to shape safe flight corridors"]
+    Q5 --> MSM["minimum_snap_manager.cpp<br/>re-checks the planned path<br/>against the newest map"]
+    Q6 --> MSM
+```
+
+| Query | Reads | Used by (COAST) | Why |
+|---|---|---|---|
+| `is_free`, `get_free`, `is_unknown` | `free_voxels_`, `occupied_voxels_raw_` | `front_end.cpp`, `minimum_snap_manager.cpp` | tell measured-empty space from never-seen space |
+| `is_occupied_inflated`, `get_occupied_inflated` | `occupied_voxels_inflated_` | `front_end.cpp`, A* | is this cell flyable for a drone of this size |
+| `heat_at`, `get_heat` | `heat_` | A* (`astar_sfc.cpp:312`), `front_end.cpp` | extra step cost near obstacles, so paths keep clearance |
+| `get_continuous_inflated_bounds` | `continuous_inflated_bounds_` | `front_end.cpp` | exact obstacle boxes for line-of-sight checks in the smoother |
+| `is_occupied_radius`, `get_obstacles_in_radius` | `kdtree_`, `inflated_centers_` | `front_end.cpp`, `dynamic_sfc.cpp`, `minimum_snap_manager.cpp` | obstacles near a point: corridor shaping, re-checking a path |
+| `get_unknown_frontier` | `free_voxels_`, `occupied_voxels_raw_`, `changed_cells_` | inside `get_obstacles_in_radius`, only when `frontier_blocks_corridors` is on (off by default) | edge of explored space |
+
 ## Layout
 
 ```
