@@ -1,4 +1,5 @@
 #include "voxel_grid_gpu.hpp"
+#include "phase_timer.hpp"   // COAST_PHASE_START/STOP: libhtk phase timers, no-ops without htk
 #include <cstdlib>
 #include <cmath>
 #include <limits>
@@ -36,6 +37,7 @@ void SparseVoxelGrid::update_from_scan(const Eigen::Vector3d& sensor_origin,
     //    collapsed from ~45 Hz to 7.4 Hz while the planner itself still finished in 9 ms.
     //    Clamping the sweep to the window cuts that to 3.30 M/s and discards nothing that is kept.
     const double window_sq = map_window_radius_ * map_window_radius_;
+    COAST_PHASE_START(Compute, "1 raycast");
     for (const auto& hit : hits) {
         const Eigen::Vector3d ray = hit - sensor_origin;
         const double len_sq = ray.squaredNorm();
@@ -46,6 +48,7 @@ void SparseVoxelGrid::update_from_scan(const Eigen::Vector3d& sensor_origin,
             raycast_mark_free(sensor_origin, hit);
         }
     }
+    COAST_PHASE_STOP(Compute, "1 raycast");
 
     // 2. Returns are OCCUPIED, and win over freedom: a beam grazing the corner of a cell
     //    where another beam terminated must not clear it. Returns beyond the window are skipped
@@ -59,6 +62,7 @@ void SparseVoxelGrid::update_from_scan(const Eigen::Vector3d& sensor_origin,
     // cost proportional to how much of the map is actually new, which in an accumulating map
     // decays to near nothing after the first few scans. Pruning removes the hit along with its
     // shadow, so a cell re-entering the window is re-inserted as new and refills correctly.
+    COAST_PHASE_START(Compute, "2 mark returns");
     const double fill_step = 0.5 * voxel_resolution_;
     const int fill_steps = occupancy_thickness_ > 0.0
         ? static_cast<int>(std::ceil(occupancy_thickness_ / fill_step)) : 0;
@@ -108,11 +112,14 @@ void SparseVoxelGrid::update_from_scan(const Eigen::Vector3d& sensor_origin,
             }
         }
     }
+    COAST_PHASE_STOP(Compute, "2 mark returns");
 
     // 3. Bound memory and query cost. Pruning walks the whole map, so amortise it rather
     //    than paying it inside every 10 Hz callback.
     if (accumulate_ && ++scans_since_prune_ >= kScansPerPrune) {
+        COAST_PHASE_START(Compute, "3 prune");
         prune_to_window(sensor_origin);
+        COAST_PHASE_STOP(Compute, "3 prune");
         scans_since_prune_ = 0;
         frontier_valid_ = false;   // wholesale removal, incremental update cannot cover it
     }
@@ -154,6 +161,7 @@ void SparseVoxelGrid::prune_to_window(const Eigen::Vector3d& sensor_origin) {
 }
 
 void SparseVoxelGrid::rebuild_derived_from_occupied() {
+    COAST_PHASE_START(Compute, "4a inflation");
     occupied_voxels_inflated_.clear();
     continuous_inflated_bounds_.clear();
     continuous_inflated_bounds_.reserve(occupied_voxels_raw_.size());
@@ -172,6 +180,7 @@ void SparseVoxelGrid::rebuild_derived_from_occupied() {
                 for (int z = a.z(); z <= b.z(); ++z)
                     occupied_voxels_inflated_.insert(Eigen::Vector3i(x, y, z));
     }
+    COAST_PHASE_STOP(Compute, "4a inflation");
 
     // Proximity field, stamped in the SAME pass so it costs one extra shell rather than a
     // second sweep of the map. Only the cells between the inflated boundary and heat_radius_
@@ -181,6 +190,7 @@ void SparseVoxelGrid::rebuild_derived_from_occupied() {
     // which is a property of the cell, not a tally of its neighbours -- adding contributions
     // would make a cell between two distant trunks look worse than one grazing a single trunk,
     // which is the opposite of what a clearance cost should say.
+    COAST_PHASE_START(Compute, "4b heat");
     heat_.clear();
     if (heat_radius_ > 0.0) {
         const double halo = inflation_radius_ + heat_radius_;
@@ -215,8 +225,11 @@ void SparseVoxelGrid::rebuild_derived_from_occupied() {
             }
         }
     }
+    COAST_PHASE_STOP(Compute, "4b heat");
 
+    COAST_PHASE_START(Compute, "4c kd-tree");
     rebuild_kdtree();
+    COAST_PHASE_STOP(Compute, "4c kd-tree");
 }
 
 void SparseVoxelGrid::raycast_mark_free(const Eigen::Vector3d& origin,

@@ -115,9 +115,15 @@ void dump_map(const std::string& dir, const Grid& g) {
 
 }  // namespace replay_detail
 
+// Called after every scan, outside the timed region: after_scan(scan index, counted, update_ms).
+// `counted` is false for warm-up scans. The default does nothing.
+struct NoScanHook {
+    void operator()(std::size_t, bool, double) const {}
+};
+
 // Runs the whole benchmark for one implementation. `name` labels the output ("CPU", "GPU").
-template <class Grid>
-int replay_main(int argc, char** argv, const char* name) {
+template <class Grid, class AfterScan = NoScanHook>
+int replay_main(int argc, char** argv, const char* name, AfterScan after_scan = {}) {
     using namespace replay_detail;
     const Options o = parse(argc, argv);
 
@@ -155,10 +161,12 @@ int replay_main(int argc, char** argv, const char* name) {
                 (void)n;
                 f_ms = std::chrono::duration<double, std::milli>(Clock::now() - f0).count();
             }
-            if (static_cast<int>(k) >= o.warmup) {
+            const bool counted = static_cast<int>(k) >= o.warmup;
+            if (counted) {
                 update_ms.push_back(u_ms);
                 frontier_ms.push_back(f_ms);
             }
+            after_scan(k, counted, u_ms);
             if (csv.is_open()) {
                 csv << k << ',' << scans[k].hits.size() << ',' << u_ms << ',' << f_ms << ','
                     << grid->num_free() << ',' << grid->num_raw() << ',' << grid->num_inflated()

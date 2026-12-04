@@ -1,4 +1,5 @@
 build/
+build-*/
 results/
 *.cvms
 __pycache__/

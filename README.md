@@ -346,6 +346,34 @@ Compare the two on the same recording:
 diff -r results/map_cpu results/map_gpu      # empty output: identical maps
 ```
 
+### Per-phase timing (libhtk)
+
+`voxel_grid_gpu.cu` marks each step with `COAST_PHASE_START(kind, "name")` /
+`COAST_PHASE_STOP(kind, "name")` (`common/phase_timer.hpp`): `1 raycast`, `2 mark returns`,
+`3 prune`, `4a inflation`, `4b heat`, `4c kd-tree`. Add your own the same way, e.g.
+`COAST_PHASE_START(Copy, "copy in")` around a `cudaMemcpy`; kinds are htk's `Compute`, `Copy`,
+`GPU` and `Generic`.
+
+With `-DCOAST_USE_HTK=ON` the timers record through libhtk (`htkTimer_start` / `htkTimer_stop`)
+and `bench_gpu` prints a per-phase table after the usual summary: runs, mean, median, p95, max,
+ms per scan, their sum, and how much of `update_from_scan` falls outside every phase. Without
+the option the macros compile to nothing. Use a separate build directory, so the normal build
+stays free of timer overhead for headline numbers:
+
+```bash
+cmake -S . -B build-htk -DCOAST_USE_HTK=ON
+cmake --build build-htk --target bench_gpu -j2
+./build-htk/bench_gpu results/bench_open.cvms --repeat 3
+```
+
+- Each START and STOP calls `cudaDeviceSynchronize()` before reading the clock, so a phase
+  holds exactly the GPU work launched inside it (a kernel launch returns before the kernel
+  runs). This also means phases never overlap, which is what a breakdown needs but not how a
+  tuned pipeline would run: take the end-to-end number from `build/`.
+- After every scan `bench_gpu` collects that scan's entries and clears htk's timer list.
+  libhtk's start walks the whole list, so a list left to grow over thousands of scans would
+  make each timer slower and partly land inside the measurement.
+
 Compiling `voxel_grid_gpu.cu` with nvcc takes several minutes and a lot of memory on the Orin
 (Eigen and nanoflann are heavy for it); close other large programs if the build runs out of RAM.
 
