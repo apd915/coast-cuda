@@ -51,6 +51,45 @@ else()
 endif()
 
 # ------------------------------------------------------------------------------------------
+# libhtk (ECEN 528 course library: htkTime_start / htkTime_stop, htkLog, ...). Optional.
+# Not part of this repository: point HTK_DIR at a local copy of the course's libhtk.
+# Link a target with `target_link_libraries(<target> PRIVATE htk)`; it then sees
+# COAST_HAVE_HTK=1 and can `#include "htk.h"`. Call htk_init(&argc, &argv) before timing.
+# ------------------------------------------------------------------------------------------
+option(COAST_USE_HTK "Build the course's libhtk and make the 'htk' target available" OFF)
+set(HTK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/hpc-labs/libhtk" CACHE PATH "libhtk source directory")
+# By default libhtk prints a line on every htkTime_stop. Inside a timed loop that printing
+# lands inside any enclosing timer, so the quiet mode (the course's HTK_USE_COURSERA build)
+# keeps the entries and prints them all as JSON at exit instead.
+option(COAST_HTK_QUIET "libhtk: print timers/logs once at exit instead of on every call" ON)
+
+if(COAST_USE_HTK)
+  if(NOT EXISTS "${HTK_DIR}/htk.h")
+    message(FATAL_ERROR "COAST_USE_HTK is ON but ${HTK_DIR}/htk.h does not exist. "
+                        "Set -DHTK_DIR=/path/to/libhtk.")
+  endif()
+  # Same sources as libhtk's own Makefile. That leaves out vendor/json11.cpp (which also does
+  # not compile with GCC 13) and relies on the optimiser to delete libhtk's dead json11 calls
+  # (HTK_USE_JSON11=0), so libhtk is always built optimised, as the course builds it, even in
+  # a Debug build. Only libhtk: your own code still follows CMAKE_BUILD_TYPE.
+  file(GLOB HTK_SOURCES CONFIGURE_DEPENDS "${HTK_DIR}/*.cpp")
+  list(FILTER HTK_SOURCES EXCLUDE REGEX "_test\\.cpp$")
+  add_library(htk STATIC ${HTK_SOURCES})
+  # Built as the course builds it (C++11), and without the project-wide eigen_safety
+  # force-include, which is for COAST's code only.
+  set_target_properties(htk PROPERTIES CXX_STANDARD 11 COMPILE_OPTIONS "")
+  target_compile_options(htk PRIVATE -O3 -w)   # -w: third-party code, don't drown our warnings
+  target_include_directories(htk PUBLIC "${HTK_DIR}")
+  # htk.h reads these too, so every user of the library must see the same values.
+  target_compile_definitions(htk PUBLIC HTK_USE_JSON11=0 INTERFACE COAST_HAVE_HTK=1)
+  if(COAST_HTK_QUIET)
+    target_compile_definitions(htk PUBLIC HTK_USE_COURSERA)
+  endif()
+  target_link_libraries(htk PUBLIC m rt)
+  message(STATUS "libhtk: ${HTK_DIR} (quiet=${COAST_HTK_QUIET})")
+endif()
+
+# ------------------------------------------------------------------------------------------
 # Tests (COAST's voxel-map tests)
 # ------------------------------------------------------------------------------------------
 option(BUILD_TESTING "Build the GoogleTest suite" ON)

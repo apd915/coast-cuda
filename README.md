@@ -127,6 +127,34 @@ replays against replays.
 `occupied_inflated.txt`, `heat.txt`), for checking that another implementation produces the same
 map from the same recording.
 
+## Course timing library (libhtk), optional
+
+The ECEN 528 lab library is not part of this repository. With a local copy (by default at
+`hpc-labs/libhtk`, which is git-ignored), turn it on with:
+
+```bash
+cmake -S . -B build -DCOAST_USE_HTK=ON                     # or -DHTK_DIR=/path/to/libhtk
+```
+
+This adds a static library target `htk`. A target that links it
+(`target_link_libraries(<target> PRIVATE htk)`) can `#include "htk.h"`, sees `COAST_HAVE_HTK=1`,
+and must call `htk_init(&argc, &argv)` before using `htkTime_start` / `htkTime_stop`.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `COAST_USE_HTK` | OFF | build libhtk and provide the `htk` target |
+| `HTK_DIR` | `hpc-labs/libhtk` | libhtk source directory |
+| `COAST_HTK_QUIET` | ON | keep timer/log entries and print them as JSON at exit (the course's `HTK_USE_COURSERA` build) instead of printing on every `htkTime_stop`, which would land inside any enclosing timer; OFF gives the labs' print-on-every-call behaviour |
+
+libhtk is always compiled with `-O3`, even in Debug builds. It needs the optimizer to remove its
+unused JSON code: its bundled `json11.cpp` is left out, as in the course Makefile, and doesn't
+compile with GCC 13 anyway. Your own code still follows `CMAKE_BUILD_TYPE`.
+
+Every `htkTime_start`/`htkTime_stop` pair adds an entry that is never freed, and each start walks
+all earlier entries inside the timed interval: about 35 µs per pair over the first 10k pairs,
+growing to about 670 µs by 50k. Use it for a few coarse phases per scan, not for fine-grained
+timing in long runs.
+
 ## CUDA
 
 Not used yet. The toolkit installs with `sudo apt install cuda-toolkit` (CUDA 13.2 on JetPack

@@ -2,3 +2,5 @@ build/
 results/
 *.cvms
 __pycache__/
+hpc-labs/
+.vscode/
