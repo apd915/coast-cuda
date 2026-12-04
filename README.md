@@ -32,12 +32,18 @@ coast_cpu/     CPU baseline, copied UNMODIFIED from byu-magicc/coast @ a7780e0
   deps/nanoflann.hpp
 common/        shared by the tools below
   grid_config.hpp   grid setup, matching roscopter's minimum_snap_manager
+  replay_bench.hpp  the replay loop, timing and map dump used by both bench_cpu and bench_gpu
   scan_io.*         .cvms scan recordings (sensor origin + NED hits per scan)
   stats.hpp         mean / median / p95 / max
 live/
   voxelmap_live.cpp ROS 2 node: Livox PointCloud2 -> preprocessing -> voxel map, timed per scan
+coast_gpu/     GPU implementation (to be written), built when CUDA is found
+  include/voxel_grid_gpu.hpp  starts as a copy of coast_cpu's header, in namespace mapping::gpu
+  include/eigen_safety_gpu.hpp  eigen_safety for nvcc's host pass only
+  src/voxel_grid_gpu.cu       starts as a copy of coast_cpu's voxel_grid.cpp
 bench/
-  bench_cpu.cpp     replays a .cvms recording through the voxel map, timed per scan
+  bench_cpu.cpp     replays a .cvms recording through the CPU voxel map, timed per scan
+  bench_gpu.cpp     the same replay through the GPU voxel map
 launch/
   mid360_pointcloud.launch.py   Livox driver in PointCloud2 mode, without RViz
 tests/         COAST's voxel-map unit tests (test_voxel_grid TEST 1, test_occupancy_thickness)
@@ -155,10 +161,28 @@ all earlier entries inside the timed interval: about 35 µs per pair over the fi
 growing to about 670 µs by 50k. Use it for a few coarse phases per scan, not for fine-grained
 timing in long runs.
 
-## CUDA
+## GPU implementation
 
-Not used yet. The toolkit installs with `sudo apt install cuda-toolkit` (CUDA 13.2 on JetPack
-7.2). Check it with `nvcc --version` after adding `/usr/local/cuda/bin` to `PATH`.
+`coast_gpu/` starts as a copy of the CPU map: `voxel_grid_gpu.cu` and `voxel_grid_gpu.hpp` are
+`coast_cpu`'s files with only the namespace (`trajectory_planner::mapping::gpu`) and include
+paths changed, so both classes can be linked side by side. Until the GPU work is written,
+`bench_gpu` therefore runs the CPU algorithm compiled by nvcc.
+
+CMake builds `coast_voxelmap_gpu` and `bench_gpu` when it finds a CUDA compiler (on `PATH`,
+`$CUDACXX`, `-DCMAKE_CUDA_COMPILER`, or JetPack's `/usr/local/cuda/bin/nvcc`), for
+`CMAKE_CUDA_ARCHITECTURES` 87 (Orin) by default. Without CUDA, or with `-DCOAST_USE_CUDA=OFF`,
+everything else still builds. The CUDA toolkit installs with `sudo apt install cuda-toolkit-13-2`.
+
+Compare the two on the same recording:
+
+```bash
+./build/bench_cpu results/bench_open.cvms --repeat 3 --dump-dir results/map_cpu
+./build/bench_gpu results/bench_open.cvms --repeat 3 --dump-dir results/map_gpu
+diff -r results/map_cpu results/map_gpu      # empty output: identical maps
+```
+
+Compiling `voxel_grid_gpu.cu` with nvcc takes several minutes and a lot of memory on the Orin
+(Eigen and nanoflann are heavy for it); close other large programs if the build runs out of RAM.
 
 ## License
 

@@ -37,6 +37,50 @@ add_executable(bench_cpu bench/bench_cpu.cpp)
 target_link_libraries(bench_cpu PRIVATE voxelmap_common)
 
 # ------------------------------------------------------------------------------------------
+# GPU implementation (coast_gpu/) and its replay benchmark. Built when a CUDA compiler is
+# found; otherwise skipped, and everything above still builds. The GPU class lives in
+# namespace trajectory_planner::mapping::gpu, so it can be linked next to the CPU one.
+# ------------------------------------------------------------------------------------------
+option(COAST_USE_CUDA "Build the GPU implementation when a CUDA compiler is available" ON)
+if(COAST_USE_CUDA)
+  # JetPack installs nvcc in /usr/local/cuda/bin, which is often not on PATH. Use it when
+  # nothing else names a compiler (-DCMAKE_CUDA_COMPILER, $CUDACXX, or nvcc on PATH).
+  find_program(_coast_nvcc_on_path nvcc)
+  if(NOT CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX} AND NOT _coast_nvcc_on_path
+     AND EXISTS /usr/local/cuda/bin/nvcc)
+    set(CMAKE_CUDA_COMPILER /usr/local/cuda/bin/nvcc CACHE FILEPATH "CUDA compiler" FORCE)
+  endif()
+  include(CheckLanguage)
+  check_language(CUDA)
+endif()
+if(COAST_USE_CUDA AND CMAKE_CUDA_COMPILER)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 87 CACHE STRING "GPU architectures to build for (87 = Orin)")
+  endif()
+  enable_language(CUDA)
+  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  find_package(CUDAToolkit REQUIRED)
+
+  add_library(coast_voxelmap_gpu STATIC coast_gpu/src/voxel_grid_gpu.cu)
+  target_include_directories(coast_voxelmap_gpu PUBLIC coast_gpu/include coast_cpu/deps)
+  target_link_libraries(coast_voxelmap_gpu PUBLIC Eigen3::Eigen CUDA::cudart)
+  # The same eigen_safety force-include as the CPU baseline, so host code is built alike;
+  # the wrapper skips it in nvcc's device pass (see coast_gpu/include/eigen_safety_gpu.hpp).
+  if(COAST_EIGEN_SAFETY)
+    target_compile_options(coast_voxelmap_gpu PRIVATE
+      "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/coast_gpu/include/eigen_safety_gpu.hpp>")
+  endif()
+
+  add_executable(bench_gpu bench/bench_gpu.cpp)
+  target_link_libraries(bench_gpu PRIVATE voxelmap_common coast_voxelmap_gpu)
+  message(STATUS "CUDA ${CMAKE_CUDA_COMPILER_VERSION}: building coast_voxelmap_gpu and bench_gpu "
+                 "for sm_${CMAKE_CUDA_ARCHITECTURES}")
+else()
+  message(STATUS "CUDA not used: skipping coast_voxelmap_gpu and bench_gpu")
+endif()
+
+# ------------------------------------------------------------------------------------------
 # Live node: Livox PointCloud2 -> voxel map. Built when ROS 2 is sourced.
 # ------------------------------------------------------------------------------------------
 find_package(rclcpp QUIET)

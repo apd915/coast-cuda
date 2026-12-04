@@ -17,8 +17,11 @@ struct GridConfig {
 
 // Mirrors minimum_snap_manager's constructor. heat_radius is set by COAST's front end
 // (front_end.cpp), which this repo does not include, so it is applied here instead.
-inline trajectory_planner::mapping::SparseVoxelGrid make_grid(const GridConfig& c) {
-    trajectory_planner::mapping::SparseVoxelGrid grid(c.resolution, c.inflation);
+// Grid is the CPU SparseVoxelGrid by default; any class with the same constructor and setters
+// (e.g. the GPU version) can be built the same way with make_grid<OtherGrid>(config).
+template <class Grid = trajectory_planner::mapping::SparseVoxelGrid>
+Grid make_grid(const GridConfig& c) {
+    Grid grid(c.resolution, c.inflation);
     grid.set_accumulate(true, c.window);
     grid.set_occupancy_thickness(c.thickness);
     grid.set_heat_radius(c.heat_radius);
