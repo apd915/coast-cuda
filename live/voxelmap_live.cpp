@@ -14,7 +14,8 @@
 // Parameters (see the README for the full table):
 //   gpu, cpu          which implementations run (default: gpu only)
 //   memory_mode       GPU memory mode: explicit | zerocopy | managed
-//   publish           publish the map + a timing label for RViz (topics under /voxelmap)
+//   publish           publish the map + a timing label for RViz (topics under /voxelmap;
+//                     voxelmap/inflated is the halo only: inflated cells minus occupied ones)
 //   publish_rate      Hz, outside the timed region
 //
 // The sensor pose is STATIC (parameters), for a LiDAR sitting on the bench. On the vehicle,
@@ -80,6 +81,22 @@ void fill_cells(PointCloud2& msg, const Cells& cells, double res) {
     }
 }
 
+// Cells of `cells` that are not in `skip` (e.g. the inflated halo without the occupied voxels it
+// contains, so a solid halo does not hide or z-fight with them).
+template <class Cells, class Skip>
+void fill_cells_except(PointCloud2& msg, const Cells& cells, const Skip& skip, double res) {
+    std::size_t n = 0;
+    for (const auto& c : cells) n += !skip.count(c);
+    start_cloud(msg, n, false);
+    sensor_msgs::PointCloud2Iterator<float> x(msg, "x"), y(msg, "y"), z(msg, "z");
+    for (const auto& c : cells) {
+        if (skip.count(c)) continue;
+        *x = static_cast<float>(c.x() * res + res / 2); ++x;
+        *y = static_cast<float>(c.y() * res + res / 2); ++y;
+        *z = static_cast<float>(c.z() * res + res / 2); ++z;
+    }
+}
+
 template <class Heat>
 void fill_heat(PointCloud2& msg, const Heat& heat, double res) {
     start_cloud(msg, heat.size(), true);
@@ -129,7 +146,7 @@ struct LaneImpl : Lane {
     std::size_t num_heat() const override { return grid.get_heat().size(); }
     void fill(PointCloud2& occ, PointCloud2& infl, PointCloud2& heat, double res) const override {
         fill_cells(occ, grid.get_occupied_raw(), res);
-        fill_cells(infl, grid.get_occupied_inflated(), res);
+        fill_cells_except(infl, grid.get_occupied_inflated(), grid.get_occupied_raw(), res);
         fill_heat(heat, grid.get_heat(), res);
     }
     Grid grid;
@@ -151,6 +168,10 @@ public:
         declare_parameter("label_frame", "map");        // frame of the timing label
         // Input and preprocessing (lidar_preprocessor's parameters and defaults).
         declare_parameter("input_topic", "/livox/lidar");
+        // Scans queued while one is processed. Keep 10 for recording (no scan dropped while the
+        // map keeps up); use 1-2 when a scan can take longer than the LiDAR period, so the map
+        // skips stale scans instead of falling further behind.
+        declare_parameter("queue_depth", 10);
         declare_parameter("min_range", 0.1);          // m; Mid-360 blind zone
         declare_parameter("max_range", 0.0);          // m; 0 = keep every return
         declare_parameter("downsample_voxel", 0.0);   // m; 0 = disabled
@@ -248,8 +269,9 @@ public:
         }
 
         const auto topic = get_parameter("input_topic").as_string();
+        const auto depth = static_cast<size_t>(std::max<int64_t>(1, get_parameter("queue_depth").as_int()));
         sub_ = create_subscription<PointCloud2>(
-            topic, 10, [this](PointCloud2::ConstSharedPtr m) { on_scan(*m); });
+            topic, depth, [this](PointCloud2::ConstSharedPtr m) { on_scan(*m); });
 
         std::string names;
         for (const auto& l : lanes_) names += (names.empty() ? "" : " + ") + l->name;

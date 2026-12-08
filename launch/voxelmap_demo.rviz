@@ -69,7 +69,7 @@ Visualization Manager:
       Size (m): 0.5
       Color Transformer: FlatColor
       Color: 255; 150; 40
-      Alpha: 0.12
+      Alpha: 1
       Decay Time: 0
       Position Transformer: XYZ
       Use Fixed Frame: true
@@ -87,12 +87,13 @@ Visualization Manager:
       Size (m): 0.5
       Color Transformer: Intensity
       Channel Name: intensity
-      Autocompute Intensity Bounds: false
+      Autocompute Intensity Bounds: true
       Min Intensity: 0
       Max Intensity: 0.55
-      Use rainbow: true
-      Invert Rainbow: false
-      Alpha: 0.35
+      Use rainbow: false
+      Min Color: 30; 60; 255
+      Max Color: 0; 255; 255
+      Alpha: 0.25
       Decay Time: 0
       Position Transformer: XYZ
       Use Fixed Frame: true

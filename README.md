@@ -299,10 +299,25 @@ ros2 launch launch/voxelmap_demo.launch.py gpu:=false cpu:=true  # CPU only
 | `driver` | `true` | also start the Livox driver; `false` if it is already running |
 | `memory_mode` | `explicit` | GPU memory mode (see above) |
 | `sensor_position_ned`, `sensor_rpy_deg` | `[0, 0, -1]`, `[0, 0, 0]` | static LiDAR pose |
+| `resolution`, `inflation`, `heat`, `window` | `0.5`, `0.79`, `1.0`, `15` | map size in metres (COAST's defaults); RViz draws boxes of `resolution` |
+| `queue_depth` | `2` | scans queued while one is processed: when a scan takes longer than 100 ms, stale scans are skipped |
+
+Fine-grained view of a small room (5 cm voxels, a one-voxel inflation shell, a one-voxel heat
+aura; about 120 ms per scan on the GPU):
+
+```bash
+ros2 launch launch/voxelmap_demo.launch.py rviz:=true resolution:=0.05 inflation:=0.045 heat:=0.05 window:=5.0
+```
+
+Avoid radii that are exact multiples of the resolution (e.g. 0.05 with 0.05 voxels): COAST's
+box extents `to_index(centre +- reach)` then sit on a rounding edge and come out lopsided. The
+GPU inflation kernel fits one voxel's box in one block, so the box can be at most 10 cells wide.
 
 The map is published in a `ned` frame; a static transform hangs it under RViz's z-up `map` frame.
-RViz shows the LiDAR returns (grey), occupied voxels (red), the inflated region (translucent
-orange) and the heat field (coloured by value), with the current per-scan times as a label above.
+RViz shows the LiDAR returns (grey), occupied voxels (red), the inflation halo (solid orange; the
+`inflated` topic leaves out the occupied cells it contains, so they do not z-fight) and the heat
+field as a translucent blue-to-cyan aura, with the current per-scan times as a label above.
+Untick *Inflated* to see the occupied voxels inside the shell.
 Walk in front of the LiDAR: you appear as occupied voxels with a halo, and the space clears as you
 move away.
 

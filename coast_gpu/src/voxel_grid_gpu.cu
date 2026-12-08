@@ -269,6 +269,12 @@ void SparseVoxelGrid::rebuild_on_gpu() {
     const int box_lo = to_index(c0 - Eigen::Vector3d::Constant(hpi)).x();
     const int box_hi = to_index(c0 + Eigen::Vector3d::Constant(hpi)).x();
     const int side = box_hi - box_lo + 1;
+    // inflate_kernel puts one voxel's whole box in one block, and a block holds at most 1024
+    // threads: the box can be at most 10 cells wide (inflation up to ~4.5 voxels).
+    if (side * side * side > 1024)
+        throw std::runtime_error("inflation box of " + std::to_string(side) + "^3 cells exceeds "
+                                 "1024 threads per block: raise voxel_resolution or lower "
+                                 "inflation_radius");
     const double reach = hpi + heat_radius_;
     const int heat_lo = to_index(c0 - Eigen::Vector3d::Constant(reach)).x();
     const int heat_hi = to_index(c0 + Eigen::Vector3d::Constant(reach)).x();

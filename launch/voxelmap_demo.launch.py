@@ -12,6 +12,10 @@ Arguments:
     publish        publish /voxelmap/* topics and the timing label (default: same as rviz)
     driver         start the Livox driver too (default true; false if it already runs)
     memory_mode    GPU memory mode: explicit | zerocopy | managed
+    resolution, inflation, heat, window   map size, metres (default 0.5, 0.79, 1.0, 15 as in COAST);
+                   RViz draws boxes of `resolution`. Fine example for a small room:
+                   resolution:=0.05 inflation:=0.12 heat:=0.25 window:=5
+    queue_depth    scans queued while one is processed (default 2: skip stale scans when slow)
     sensor_position_ned, sensor_rpy_deg   static LiDAR pose (NED metres, degrees)
     build_dir      where voxelmap_live was built (default: <repo>/build)
 
@@ -19,9 +23,11 @@ Needs ROS 2 and ~/livox_ws sourced. The map is published in a "ned" frame, attac
 "map" frame by a static transform so it shows right side up.
 """
 import os
+import tempfile
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription
+from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
+                            OpaqueFunction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
@@ -45,7 +51,12 @@ def generate_launch_description():
              '-p', ['publish:=', publish],
              '-p', ['memory_mode:=', arg('memory_mode')],
              '-p', ['sensor_position_ned:=', arg('sensor_position_ned')],
-             '-p', ['sensor_rpy_deg:=', arg('sensor_rpy_deg')]],
+             '-p', ['sensor_rpy_deg:=', arg('sensor_rpy_deg')],
+             '-p', ['voxel_resolution:=', arg('resolution')],
+             '-p', ['inflation_radius:=', arg('inflation')],
+             '-p', ['heat_radius:=', arg('heat')],
+             '-p', ['map_window_radius:=', arg('window')],
+             '-p', ['queue_depth:=', arg('queue_depth')]],
         output='screen')
 
     return LaunchDescription([
@@ -58,6 +69,11 @@ def generate_launch_description():
         DeclareLaunchArgument('sensor_position_ned', default_value='[0.0, 0.0, -1.0]'),
         DeclareLaunchArgument('sensor_rpy_deg', default_value='[0.0, 0.0, 0.0]'),
         DeclareLaunchArgument('build_dir', default_value=os.path.join(REPO, 'build')),
+        DeclareLaunchArgument('resolution', default_value='0.5'),
+        DeclareLaunchArgument('inflation', default_value='0.79'),
+        DeclareLaunchArgument('heat', default_value='1.0'),
+        DeclareLaunchArgument('window', default_value='15.0'),
+        DeclareLaunchArgument('queue_depth', default_value='2'),
 
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(HERE, 'mid360_pointcloud.launch.py')),
@@ -72,7 +88,18 @@ def generate_launch_description():
                         '--qz', '0', '--qw', '0', '--frame-id', 'map', '--child-frame-id', 'ned'],
              condition=IfCondition(publish)),
 
-        Node(package='rviz2', executable='rviz2', name='rviz2',
-             arguments=['-d', os.path.join(HERE, 'voxelmap_demo.rviz')],
-             condition=IfCondition(rviz)),
+        OpaqueFunction(function=start_rviz),
     ])
+
+
+def start_rviz(context):
+    """RViz with voxelmap_demo.rviz, its voxel boxes resized to the map's resolution."""
+    if LaunchConfiguration('rviz').perform(context).lower() != 'true':
+        return []
+    res = float(LaunchConfiguration('resolution').perform(context))
+    with open(os.path.join(HERE, 'voxelmap_demo.rviz')) as f:
+        layout = f.read().replace('Size (m): 0.5', f'Size (m): {res}')
+    out = tempfile.NamedTemporaryFile('w', suffix='.rviz', prefix='voxelmap_demo_', delete=False)
+    out.write(layout)
+    out.close()
+    return [Node(package='rviz2', executable='rviz2', name='rviz2', arguments=['-d', out.name])]
