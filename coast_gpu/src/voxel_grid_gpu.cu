@@ -28,62 +28,88 @@ namespace gpu {
                                      " at " + __FILE__ + ":" + std::to_string(__LINE__));         \
     } while (0)
 
-// Device buffers, allocated on first use and grown when a scan needs more; reused every scan
-// (cudaMalloc per scan would cost more than the work). All per-cell arrays index the same dense
-// box (origin + size, x fastest), recomputed every scan around the occupied voxels.
+// A buffer the CPU and GPU exchange every scan. `h` is what the CPU reads/writes, `d` what kernels
+// use. Explicit: separate host array + device array, copied with cudaMemcpy. ZeroCopy: pinned,
+// mapped host memory, d = the device alias of h. Managed: one managed allocation, h == d.
+template <class T>
+struct IoBuffer {
+    T* h = nullptr;
+    T* d = nullptr;
+    size_t cap = 0;
+    MemoryMode mode = MemoryMode::Explicit;
+
+    void release() {   // no throwing: also called from destructors
+        if (mode == MemoryMode::Explicit) { delete[] h; cudaFree(d); }
+        else if (mode == MemoryMode::ZeroCopy) cudaFreeHost(h);
+        else cudaFree(h);
+        h = d = nullptr;
+        cap = 0;
+    }
+    // Make room for n elements (contents are not kept).
+    void reserve(size_t n, MemoryMode m) {
+        if (n <= cap && m == mode) return;
+        release();
+        mode = m;
+        cap = n + n / 2;
+        const size_t bytes = cap * sizeof(T);
+        switch (m) {
+            case MemoryMode::Explicit:
+                h = new T[cap];
+                CUDA_CHECK(cudaMalloc(&d, bytes));
+                break;
+            case MemoryMode::ZeroCopy:
+                CUDA_CHECK(cudaHostAlloc(&h, bytes, cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostGetDevicePointer(&d, h, 0));
+                break;
+            case MemoryMode::Managed:
+                CUDA_CHECK(cudaMallocManaged(&h, bytes));
+                d = h;
+                break;
+        }
+    }
+    void to_device(size_t n) {   // only Explicit needs a copy
+        if (mode == MemoryMode::Explicit && n)
+            CUDA_CHECK(cudaMemcpy(d, h, n * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    void to_host(size_t n) {
+        if (mode == MemoryMode::Explicit && n)
+            CUDA_CHECK(cudaMemcpy(h, d, n * sizeof(T), cudaMemcpyDeviceToHost));
+    }
+    ~IoBuffer() { release(); }
+};
+
+// Device-only scratch, grown on demand (contents are not kept).
+template <class T>
+struct DevBuffer {
+    T* d = nullptr;
+    size_t cap = 0;
+    void reserve(size_t n) {
+        if (n <= cap) return;
+        cudaFree(d);
+        cap = n + n / 2;
+        CUDA_CHECK(cudaMalloc(&d, cap * sizeof(T)));
+    }
+    ~DevBuffer() { cudaFree(d); }
+};
+
+// Everything the GPU path keeps between scans. All per-cell arrays index the same dense box
+// (origin + size, x fastest), recomputed every scan around the occupied voxels.
 struct GpuBuffers {
-    // inputs
-    int3*          d_occ        = nullptr;  // packed occupied voxels (world voxel indices)
-    // 4a: inflation
-    unsigned char* d_occ_grid   = nullptr;  // dense: 1 = occupied (read by the heat kernel)
-    unsigned int*  d_infl_flag  = nullptr;  // dense: 1 = inflated. 32-bit: atomicCAS has no byte form
-    int*           d_infl_list  = nullptr;  // dense indices of inflated cells, duplicate-free
-    double*        d_bounds     = nullptr;  // 6 doubles per occupied voxel: lo xyz, hi xyz
-    // 4b: heat
-    unsigned int*  d_cand_flag  = nullptr;  // dense: 1 = already a heat candidate
-    int*           d_cand_list  = nullptr;  // candidate cells (narrow band around the inflated set)
-    int*           d_heat_idx   = nullptr;  // heat output: dense index ...
-    float*         d_heat_val   = nullptr;  //   ... and value, one entry per cell with heat
-    unsigned int*  d_counts     = nullptr;  // [0] inflated, [1] candidates, [2] heat entries
-    size_t occ_cap = 0, cell_cap = 0;
-
-    // Host staging, kept between scans to avoid reallocating.
-    std::vector<int3> occ_list;
-    std::vector<int> infl_list, heat_idx;
-    std::vector<float> heat_val;
-    std::vector<double> bounds;
-
-    void reserve(size_t n_occ, size_t n_cells) {
-        if (n_occ > occ_cap) {
-            occ_cap = n_occ + n_occ / 2;
-            CUDA_CHECK(cudaFree(d_occ));
-            CUDA_CHECK(cudaFree(d_bounds));
-            CUDA_CHECK(cudaMalloc(&d_occ, occ_cap * sizeof(int3)));
-            CUDA_CHECK(cudaMalloc(&d_bounds, occ_cap * 6 * sizeof(double)));
-        }
-        if (n_cells > cell_cap) {
-            cell_cap = n_cells + n_cells / 2;
-            for (void* p : {(void*)d_occ_grid, (void*)d_infl_flag, (void*)d_infl_list,
-                            (void*)d_cand_flag, (void*)d_cand_list, (void*)d_heat_idx,
-                            (void*)d_heat_val})
-                CUDA_CHECK(cudaFree(p));
-            // every list holds at most one entry per cell
-            CUDA_CHECK(cudaMalloc(&d_occ_grid, cell_cap * sizeof(unsigned char)));
-            CUDA_CHECK(cudaMalloc(&d_infl_flag, cell_cap * sizeof(unsigned int)));
-            CUDA_CHECK(cudaMalloc(&d_infl_list, cell_cap * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_cand_flag, cell_cap * sizeof(unsigned int)));
-            CUDA_CHECK(cudaMalloc(&d_cand_list, cell_cap * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_heat_idx, cell_cap * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_heat_val, cell_cap * sizeof(float)));
-        }
-        if (!d_counts) CUDA_CHECK(cudaMalloc(&d_counts, 3 * sizeof(unsigned int)));
-    }
-    ~GpuBuffers() {   // no throwing in a destructor
-        for (void* p : {(void*)d_occ, (void*)d_occ_grid, (void*)d_infl_flag, (void*)d_infl_list,
-                        (void*)d_bounds, (void*)d_cand_flag, (void*)d_cand_list,
-                        (void*)d_heat_idx, (void*)d_heat_val, (void*)d_counts})
-            cudaFree(p);
-    }
+    // exchanged with the CPU every scan (allocated according to the MemoryMode)
+    IoBuffer<int3>   occ;        // in:  packed occupied voxels (world voxel indices)
+    IoBuffer<int>    infl_list;  // out: dense indices of inflated cells, duplicate-free
+    IoBuffer<double> bounds;     // out: 6 doubles per occupied voxel: lo xyz, hi xyz
+    IoBuffer<int>    heat_idx;   // out: dense index of each cell with heat ...
+    IoBuffer<float>  heat_val;   //      ... and its value
+    // GPU-only scratch (always device memory)
+    DevBuffer<unsigned char> occ_grid;   // dense: 1 = occupied (read by the heat kernel)
+    DevBuffer<unsigned int>  infl_flag;  // dense: 1 = inflated (32-bit: atomicCAS has no byte form)
+    DevBuffer<unsigned int>  cand_flag;  // dense: 1 = already a heat candidate
+    DevBuffer<int>           cand_list;  // candidate cells (narrow band around the inflated set)
+    // Counters [inflated, candidates, heat entries]: device memory in every mode. Thousands of
+    // atomicAdds land on them, and atomics on host-mapped memory are slow over PCIe and not
+    // atomic with respect to the host; reading 12 bytes back is cheap.
+    DevBuffer<unsigned int>  counts;
 };
 
 // Dense index of a world cell in the box (x fastest).
@@ -190,6 +216,38 @@ SparseVoxelGrid::~SparseVoxelGrid() = default;
 SparseVoxelGrid::SparseVoxelGrid(SparseVoxelGrid&&) noexcept = default;
 SparseVoxelGrid& SparseVoxelGrid::operator=(SparseVoxelGrid&&) noexcept = default;
 
+void SparseVoxelGrid::set_memory_mode(MemoryMode m) {
+    memory_mode_ = m;   // IoBuffer::reserve reallocates in the new mode on the next rebuild
+}
+
+const char* to_string(MemoryMode m) {
+    switch (m) {
+        case MemoryMode::Explicit: return "explicit";
+        case MemoryMode::ZeroCopy: return "zerocopy";
+        case MemoryMode::Managed:  return "managed";
+    }
+    return "?";
+}
+
+bool parse_memory_mode(const std::string& s, MemoryMode& out) {
+    if (s == "explicit") { out = MemoryMode::Explicit; return true; }
+    if (s == "zerocopy") { out = MemoryMode::ZeroCopy; return true; }
+    if (s == "managed")  { out = MemoryMode::Managed;  return true; }
+    return false;
+}
+
+std::string gpu_device_summary() {
+    int dev = 0;
+    cudaDeviceProp p{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess)
+        return "no CUDA device";
+    return std::string(p.name) + ", sm_" + std::to_string(p.major) + std::to_string(p.minor) +
+           ", " + std::to_string(p.multiProcessorCount) + " SMs, " +
+           (p.integrated ? "integrated (shared DRAM)" : "discrete (own memory, PCIe)") +
+           ", canMapHostMemory " + std::to_string(p.canMapHostMemory) +
+           ", concurrentManagedAccess " + std::to_string(p.concurrentManagedAccess);
+}
+
 // Steps 4a + 4b on the GPU. Fills occupied_voxels_inflated_, continuous_inflated_bounds_ and
 // heat_ from occupied_voxels_raw_, exactly as the CPU's rebuild_derived_from_occupied() does.
 void SparseVoxelGrid::rebuild_on_gpu() {
@@ -199,6 +257,7 @@ void SparseVoxelGrid::rebuild_on_gpu() {
     if (occupied_voxels_raw_.empty()) return;   // a 0-block launch is an error
     if (!gpu_) gpu_ = std::make_unique<GpuBuffers>();   // e.g. after being moved from
     GpuBuffers& g = *gpu_;
+    const MemoryMode mode = memory_mode_;
 
     const double half = voxel_resolution_ / 2.0;
     const double hpi = half + inflation_radius_;
@@ -220,19 +279,20 @@ void SparseVoxelGrid::rebuild_on_gpu() {
     // a voxel, and the heat kernel reads heat_hi beyond a candidate.
     const int margin = want_heat ? 2 * std::max(heat_hi, -heat_lo) : std::max(box_hi, -box_lo);
 
-    // --- pack occupied voxels + bounding box (one pass over the CPU set) ---
+    // --- pack occupied voxels + bounding box, straight into the input buffer ---
     COAST_PHASE_START(Compute, "4ab pack");
+    const int n_occ = static_cast<int>(occupied_voxels_raw_.size());
+    g.occ.reserve(n_occ, mode);
+    g.bounds.reserve(6 * static_cast<size_t>(n_occ), mode);
     constexpr int INF = std::numeric_limits<int>::max();
     constexpr int NEG_INF = std::numeric_limits<int>::lowest();
     int3 lo = make_int3(INF, INF, INF), hi = make_int3(NEG_INF, NEG_INF, NEG_INF);
-    g.occ_list.clear();
-    g.occ_list.reserve(occupied_voxels_raw_.size());
+    int k = 0;
     for (const auto& v : occupied_voxels_raw_) {
-        g.occ_list.push_back(make_int3(v.x(), v.y(), v.z()));
+        g.occ.h[k++] = make_int3(v.x(), v.y(), v.z());
         lo.x = std::min(lo.x, v.x()); lo.y = std::min(lo.y, v.y()); lo.z = std::min(lo.z, v.z());
         hi.x = std::max(hi.x, v.x()); hi.y = std::max(hi.y, v.y()); hi.z = std::max(hi.z, v.z());
     }
-    const int n_occ = static_cast<int>(g.occ_list.size());
     const int3 origin = make_int3(lo.x - margin, lo.y - margin, lo.z - margin);
     const int3 size = make_int3(hi.x - lo.x + 1 + 2 * margin,
                                 hi.y - lo.y + 1 + 2 * margin,
@@ -240,35 +300,43 @@ void SparseVoxelGrid::rebuild_on_gpu() {
     const size_t n_cells = static_cast<size_t>(size.x) * size.y * size.z;
     COAST_PHASE_STOP(Compute, "4ab pack");
 
-    // --- copy in, clear ---
+    // --- copy in (Explicit only), clear scratch ---
     COAST_PHASE_START(Copy, "4ab copy in + clear");
-    g.reserve(n_occ, n_cells);
-    CUDA_CHECK(cudaMemcpy(g.d_occ, g.occ_list.data(), n_occ * sizeof(int3), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemset(g.d_occ_grid, 0, n_cells * sizeof(unsigned char)));
-    CUDA_CHECK(cudaMemset(g.d_infl_flag, 0, n_cells * sizeof(unsigned int)));
-    if (want_heat) CUDA_CHECK(cudaMemset(g.d_cand_flag, 0, n_cells * sizeof(unsigned int)));
-    CUDA_CHECK(cudaMemset(g.d_counts, 0, 3 * sizeof(unsigned int)));
+    g.infl_list.reserve(n_cells, mode);   // every list holds at most one entry per cell
+    if (want_heat) {
+        g.heat_idx.reserve(n_cells, mode);
+        g.heat_val.reserve(n_cells, mode);
+    }
+    g.occ_grid.reserve(n_cells);
+    g.infl_flag.reserve(n_cells);
+    g.cand_flag.reserve(n_cells);
+    g.cand_list.reserve(n_cells);
+    g.counts.reserve(3);
+    g.occ.to_device(n_occ);
+    CUDA_CHECK(cudaMemset(g.occ_grid.d, 0, n_cells * sizeof(unsigned char)));
+    CUDA_CHECK(cudaMemset(g.infl_flag.d, 0, n_cells * sizeof(unsigned int)));
+    if (want_heat) CUDA_CHECK(cudaMemset(g.cand_flag.d, 0, n_cells * sizeof(unsigned int)));
+    CUDA_CHECK(cudaMemset(g.counts.d, 0, 3 * sizeof(unsigned int)));
     COAST_PHASE_STOP(Copy, "4ab copy in + clear");
 
     // --- 4a: one launch, n_occ blocks x side^3 threads ---
     COAST_PHASE_START(Compute, "4a inflate kernel");
-    inflate_kernel<<<n_occ, dim3(side, side, side)>>>(g.d_occ, origin, size, box_lo, g.d_occ_grid,
-                                                       g.d_infl_flag, g.d_infl_list, g.d_counts,
-                                                       g.d_bounds, voxel_resolution_, half, hpi);
+    inflate_kernel<<<n_occ, dim3(side, side, side)>>>(g.occ.d, origin, size, box_lo, g.occ_grid.d,
+                                                       g.infl_flag.d, g.infl_list.d, g.counts.d,
+                                                       g.bounds.d, voxel_resolution_, half, hpi);
     CUDA_CHECK(cudaGetLastError());
     unsigned int n_infl = 0;   // needed on the host to size the band launch (also waits for 4a)
-    CUDA_CHECK(cudaMemcpy(&n_infl, g.d_counts, sizeof(unsigned int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&n_infl, g.counts.d, sizeof(unsigned int), cudaMemcpyDeviceToHost));
     COAST_PHASE_STOP(Compute, "4a inflate kernel");
 
-    unsigned int counts[3] = {n_infl, 0, 0};
     if (want_heat) {
         // --- 4b part 1: narrow band of candidate cells ---
         COAST_PHASE_START(Compute, "4b band kernel");
         const long n_threads = static_cast<long>(n_infl) * band_side * band_side * band_side;
         const int block = 256;
         band_kernel<<<static_cast<unsigned int>((n_threads + block - 1) / block), block>>>(
-            g.d_infl_list, static_cast<int>(n_infl), band_lo, band_side, size, g.d_infl_flag,
-            g.d_cand_flag, g.d_cand_list, g.d_counts + 1);
+            g.infl_list.d, static_cast<int>(n_infl), band_lo, band_side, size, g.infl_flag.d,
+            g.cand_flag.d, g.cand_list.d, g.counts.d + 1);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
         COAST_PHASE_STOP(Compute, "4b band kernel");
@@ -278,26 +346,23 @@ void SparseVoxelGrid::rebuild_on_gpu() {
         // Enough threads to fill the GPU once; each loops over candidates if there are more.
         int sms = 0;
         CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
-        heat_kernel<<<sms * 6, 256>>>(g.d_cand_list, g.d_counts + 1, heat_lo, heat_hi, size,
-                                      g.d_occ_grid, voxel_resolution_, hpi, heat_radius_,
-                                      g.d_heat_idx, g.d_heat_val, g.d_counts + 2);
+        heat_kernel<<<sms * 6, 256>>>(g.cand_list.d, g.counts.d + 1, heat_lo, heat_hi, size,
+                                      g.occ_grid.d, voxel_resolution_, hpi, heat_radius_,
+                                      g.heat_idx.d, g.heat_val.d, g.counts.d + 2);
         CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaDeviceSynchronize());
         COAST_PHASE_STOP(Compute, "4b heat kernel");
     }
 
-    // --- copy out ---
+    // --- copy out (Explicit only; the other modes just wait for the GPU) ---
     COAST_PHASE_START(Copy, "4ab copy out");
-    CUDA_CHECK(cudaMemcpy(counts, g.d_counts, 3 * sizeof(unsigned int), cudaMemcpyDeviceToHost));
-    g.infl_list.resize(counts[0]);
-    g.bounds.resize(6 * static_cast<size_t>(n_occ));
-    g.heat_idx.resize(counts[2]);
-    g.heat_val.resize(counts[2]);
-    CUDA_CHECK(cudaMemcpy(g.infl_list.data(), g.d_infl_list, counts[0] * sizeof(int), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(g.bounds.data(), g.d_bounds, g.bounds.size() * sizeof(double), cudaMemcpyDeviceToHost));
-    if (counts[2] > 0) {
-        CUDA_CHECK(cudaMemcpy(g.heat_idx.data(), g.d_heat_idx, counts[2] * sizeof(int), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(g.heat_val.data(), g.d_heat_val, counts[2] * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());   // the CPU must not read any output before this
+    unsigned int counts[3] = {0, 0, 0};
+    CUDA_CHECK(cudaMemcpy(counts, g.counts.d, 3 * sizeof(unsigned int), cudaMemcpyDeviceToHost));
+    g.infl_list.to_host(counts[0]);
+    g.bounds.to_host(6 * static_cast<size_t>(n_occ));
+    if (want_heat) {
+        g.heat_idx.to_host(counts[2]);
+        g.heat_val.to_host(counts[2]);
     }
     COAST_PHASE_STOP(Copy, "4ab copy out");
 
@@ -308,10 +373,10 @@ void SparseVoxelGrid::rebuild_on_gpu() {
     };
     COAST_PHASE_START(Compute, "4a unpack");
     occupied_voxels_inflated_.reserve(counts[0]);
-    for (const int i : g.infl_list) occupied_voxels_inflated_.insert(world(i));
+    for (unsigned int j = 0; j < counts[0]; ++j) occupied_voxels_inflated_.insert(world(g.infl_list.h[j]));
     continuous_inflated_bounds_.reserve(n_occ);   // same order as the CPU: iteration order of the set
-    for (int k = 0; k < n_occ; ++k) {
-        const double* b = &g.bounds[6 * k];
+    for (int j = 0; j < n_occ; ++j) {
+        const double* b = &g.bounds.h[6 * static_cast<size_t>(j)];
         continuous_inflated_bounds_.emplace_back(Eigen::Vector3d(b[0], b[1], b[2]),
                                                  Eigen::Vector3d(b[3], b[4], b[5]));
     }
@@ -319,7 +384,7 @@ void SparseVoxelGrid::rebuild_on_gpu() {
 
     COAST_PHASE_START(Compute, "4b unpack");
     heat_.reserve(counts[2]);
-    for (unsigned int k = 0; k < counts[2]; ++k) heat_.emplace(world(g.heat_idx[k]), g.heat_val[k]);
+    for (unsigned int j = 0; j < counts[2]; ++j) heat_.emplace(world(g.heat_idx.h[j]), g.heat_val.h[j]);
     COAST_PHASE_STOP(Compute, "4b unpack");
 }
 

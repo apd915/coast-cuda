@@ -2,6 +2,7 @@
 
 #include <Eigen/Dense>
 #include <vector>
+#include <string>
 #include <unordered_set>
 #include <unordered_map>
 #include <cmath>
@@ -62,6 +63,19 @@ using KDTreeType = nanoflann::KDTreeSingleIndexAdaptor<
 // C++: bench_gpu.cpp and other g++-compiled code include it without seeing any CUDA types.
 struct GpuBuffers;
 
+/// Where the buffers the CPU and GPU exchange every scan live (the packed occupied voxels in;
+/// the inflated list, heat entries and bounds out). GPU-only scratch (dense flags, occupancy
+/// grid, candidates) and the small counters always stay in device memory.
+///   Explicit : cudaMalloc + cudaMemcpy each way (portable default)
+///   ZeroCopy : pinned, mapped host memory (cudaHostAlloc + cudaHostAllocMapped); no copies,
+///              the GPU accesses host memory directly (same DRAM on a Jetson, PCIe on a laptop)
+///   Managed  : cudaMallocManaged; no copies, the driver keeps both sides coherent
+enum class MemoryMode { Explicit, ZeroCopy, Managed };
+const char* to_string(MemoryMode m);
+bool parse_memory_mode(const std::string& s, MemoryMode& out);   // "explicit" | "zerocopy" | "managed"
+/// One line describing device 0: name, compute capability, integrated, mapped/managed support.
+std::string gpu_device_summary();
+
 class SparseVoxelGrid {
 public:
     explicit SparseVoxelGrid(double resolution = 1.0, double inflation_radius = 0.0);
@@ -70,6 +84,11 @@ public:
     ~SparseVoxelGrid();
     SparseVoxelGrid(SparseVoxelGrid&&) noexcept;
     SparseVoxelGrid& operator=(SparseVoxelGrid&&) noexcept;
+
+    /// Choose how per-scan input/output buffers are allocated (see MemoryMode). Takes effect on
+    /// the next rebuild; buffers are reallocated then.
+    void set_memory_mode(MemoryMode m);
+    MemoryMode memory_mode() const { return memory_mode_; }
 
     /**
      * Incrementally updates the grid from a new set of obstacles.
@@ -382,6 +401,7 @@ private:
     /// and heat_ from occupied_voxels_raw_. See voxel_grid_gpu.cu.
     void rebuild_on_gpu();
     std::unique_ptr<GpuBuffers> gpu_;
+    MemoryMode memory_mode_ = MemoryMode::Explicit;
 
     std::vector<Eigen::Vector3d> virtual_obstacles_;
 };

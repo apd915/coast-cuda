@@ -121,9 +121,16 @@ struct NoScanHook {
     void operator()(std::size_t, bool, double) const {}
 };
 
+// Called on every freshly built grid, before its first scan: configure(grid). The default does
+// nothing; bench_gpu uses it to set the memory mode.
+struct NoConfigure {
+    template <class G> void operator()(G&) const {}
+};
+
 // Runs the whole benchmark for one implementation. `name` labels the output ("CPU", "GPU").
-template <class Grid, class AfterScan = NoScanHook>
-int replay_main(int argc, char** argv, const char* name, AfterScan after_scan = {}) {
+template <class Grid, class AfterScan = NoScanHook, class Configure = NoConfigure>
+int replay_main(int argc, char** argv, const char* name, AfterScan after_scan = {},
+                Configure configure = {}) {
     using namespace replay_detail;
     const Options o = parse(argc, argv);
 
@@ -144,6 +151,7 @@ int replay_main(int argc, char** argv, const char* name, AfterScan after_scan = 
 
     for (int rep = 0; rep < o.repeat; ++rep) {
         grid.emplace(make_grid<Grid>(o.grid));
+        configure(*grid);
         const bool last = rep == o.repeat - 1;
         if (last && !o.csv.empty()) {
             csv.open(o.csv);

@@ -375,6 +375,52 @@ Compare the two on the same recording:
 diff -r results/map_cpu results/map_gpu      # empty output: identical maps
 ```
 
+### Memory modes
+
+`bench_gpu --mem explicit|zerocopy|managed` (or `set_memory_mode()` on the GPU class) chooses how
+the buffers exchanged with the CPU every scan are allocated: the packed occupied voxels going in;
+the inflated list, heat entries and bounds coming out. GPU-only scratch (dense flags, occupancy
+grid, candidates) and the small counters stay in device memory in every mode.
+
+| Mode | Allocation | Copies |
+|---|---|---|
+| `explicit` (default) | `cudaMalloc` + `cudaMemcpy` | yes, both ways |
+| `zerocopy` | pinned, mapped host memory (`cudaHostAlloc(..., cudaHostAllocMapped)`) | none: the GPU reads and writes host memory directly |
+| `managed` | `cudaMallocManaged` | none: the driver keeps CPU and GPU coherent |
+
+All three give maps bit-identical to the CPU. `bench_gpu` prints the device it runs on
+(integrated or discrete, `canMapHostMemory`, `concurrentManagedAccess`) so results are
+self-describing.
+
+Jetson Orin Nano (integrated, shared DRAM), `bench_open.cvms`, `jetson_clocks`, 870 scans, ms per
+scan:
+
+| | explicit | zerocopy | managed |
+|---|---|---|---|
+| `update_from_scan` mean (no timers) | 12.11 | 12.03 | 12.19 |
+| p95 | 13.47 | 14.23 | 14.06 |
+| copy in + clear | 0.47 | 0.47 | 0.48 |
+| kernels (inflate + band + heat) | 0.56 | 0.53 | 0.77 |
+| copy out | 0.17 | 0.05 | 0.05 |
+| unpack into host set/map | 1.03 | 1.03 | 1.02 |
+
+- Zero-copy removes the copy-out without slowing the kernels: the cheapest on shared memory.
+- Managed memory also removes it, but each kernel gets slower (driver coherence work around
+  launches on Tegra), so it comes out last.
+- "copy in + clear" is the same in every mode: it is almost all `cudaMemset` of the dense
+  scratch grids, not the input copy.
+- Overall the mode moves the total by about 1% here; on a discrete GPU (PCIe) expect a bigger
+  spread, with zero-copy likely hurting.
+
+On another machine (e.g. a laptop RTX 4060, sm_89):
+
+```bash
+cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=89      # or native
+cmake --build build -j
+./build/bench_cpu results/bench_open.cvms --repeat 3
+for m in explicit zerocopy managed; do ./build/bench_gpu results/bench_open.cvms --repeat 3 --mem $m; done
+```
+
 ### Per-phase timing (libhtk)
 
 `voxel_grid_gpu.cu` marks each step with `COAST_PHASE_START(kind, "name")` /
