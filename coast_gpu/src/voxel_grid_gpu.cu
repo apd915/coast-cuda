@@ -1,565 +1,326 @@
+// GPU code of the GPU implementation: device buffers, kernels, and the host functions that drive
+// them. Everything else (still CPU logic) is in voxel_grid_gpu.cpp, compiled by g++, because the
+// same CPU code compiled through nvcc rounds differently from the coast_cpu baseline.
 #include "voxel_grid_gpu.hpp"
-#include "phase_timer.hpp"   // COAST_PHASE_START/STOP: libhtk phase timers, no-ops without htk
-#include <cstdlib>
-#include <cmath>
+#include "phase_timer.hpp"
+
+#include <algorithm>
+#include <climits>
 #include <limits>
-#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <cuda_runtime.h>
 
 namespace trajectory_planner {
 namespace mapping {
-namespace gpu {   // GPU copy: own namespace so it can sit beside the CPU class
+namespace gpu {
+
+// ==========================================
+// GPU state and kernels
+// ==========================================
+#define CUDA_CHECK(call)                                                                          \
+    do {                                                                                          \
+        const cudaError_t err_ = (call);                                                          \
+        if (err_ != cudaSuccess)                                                                  \
+            throw std::runtime_error(std::string("CUDA error: ") + cudaGetErrorString(err_) +    \
+                                     " at " + __FILE__ + ":" + std::to_string(__LINE__));         \
+    } while (0)
+
+// Device buffers, allocated on first use and grown when a scan needs more; reused every scan
+// (cudaMalloc per scan would cost more than the work). All per-cell arrays index the same dense
+// box (origin + size, x fastest), recomputed every scan around the occupied voxels.
+struct GpuBuffers {
+    // inputs
+    int3*          d_occ        = nullptr;  // packed occupied voxels (world voxel indices)
+    // 4a: inflation
+    unsigned char* d_occ_grid   = nullptr;  // dense: 1 = occupied (read by the heat kernel)
+    unsigned int*  d_infl_flag  = nullptr;  // dense: 1 = inflated. 32-bit: atomicCAS has no byte form
+    int*           d_infl_list  = nullptr;  // dense indices of inflated cells, duplicate-free
+    double*        d_bounds     = nullptr;  // 6 doubles per occupied voxel: lo xyz, hi xyz
+    // 4b: heat
+    unsigned int*  d_cand_flag  = nullptr;  // dense: 1 = already a heat candidate
+    int*           d_cand_list  = nullptr;  // candidate cells (narrow band around the inflated set)
+    int*           d_heat_idx   = nullptr;  // heat output: dense index ...
+    float*         d_heat_val   = nullptr;  //   ... and value, one entry per cell with heat
+    unsigned int*  d_counts     = nullptr;  // [0] inflated, [1] candidates, [2] heat entries
+    size_t occ_cap = 0, cell_cap = 0;
+
+    // Host staging, kept between scans to avoid reallocating.
+    std::vector<int3> occ_list;
+    std::vector<int> infl_list, heat_idx;
+    std::vector<float> heat_val;
+    std::vector<double> bounds;
+
+    void reserve(size_t n_occ, size_t n_cells) {
+        if (n_occ > occ_cap) {
+            occ_cap = n_occ + n_occ / 2;
+            CUDA_CHECK(cudaFree(d_occ));
+            CUDA_CHECK(cudaFree(d_bounds));
+            CUDA_CHECK(cudaMalloc(&d_occ, occ_cap * sizeof(int3)));
+            CUDA_CHECK(cudaMalloc(&d_bounds, occ_cap * 6 * sizeof(double)));
+        }
+        if (n_cells > cell_cap) {
+            cell_cap = n_cells + n_cells / 2;
+            for (void* p : {(void*)d_occ_grid, (void*)d_infl_flag, (void*)d_infl_list,
+                            (void*)d_cand_flag, (void*)d_cand_list, (void*)d_heat_idx,
+                            (void*)d_heat_val})
+                CUDA_CHECK(cudaFree(p));
+            // every list holds at most one entry per cell
+            CUDA_CHECK(cudaMalloc(&d_occ_grid, cell_cap * sizeof(unsigned char)));
+            CUDA_CHECK(cudaMalloc(&d_infl_flag, cell_cap * sizeof(unsigned int)));
+            CUDA_CHECK(cudaMalloc(&d_infl_list, cell_cap * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_cand_flag, cell_cap * sizeof(unsigned int)));
+            CUDA_CHECK(cudaMalloc(&d_cand_list, cell_cap * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_heat_idx, cell_cap * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_heat_val, cell_cap * sizeof(float)));
+        }
+        if (!d_counts) CUDA_CHECK(cudaMalloc(&d_counts, 3 * sizeof(unsigned int)));
+    }
+    ~GpuBuffers() {   // no throwing in a destructor
+        for (void* p : {(void*)d_occ, (void*)d_occ_grid, (void*)d_infl_flag, (void*)d_infl_list,
+                        (void*)d_bounds, (void*)d_cand_flag, (void*)d_cand_list,
+                        (void*)d_heat_idx, (void*)d_heat_val, (void*)d_counts})
+            cudaFree(p);
+    }
+};
+
+// Dense index of a world cell in the box (x fastest).
+__device__ __forceinline__ int dense_index(int x, int y, int z, int3 origin, int3 size) {
+    return (x - origin.x) + size.x * ((y - origin.y) + size.y * (z - origin.z));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4a. One block per occupied voxel, one thread per cell of its inflation box
+// (blockDim = side^3, threadIdx.x -> dx so neighbouring threads hit neighbouring cells).
+// ---------------------------------------------------------------------------------------------
+__global__ void inflate_kernel(const int3* occ, int3 origin, int3 size, int box_lo,
+                               unsigned char* occ_grid, unsigned int* flag, int* list,
+                               unsigned int* count, double* bounds,
+                               double res, double half, double half_plus_inflation) {
+    const int3 v = occ[blockIdx.x];             // my occupied voxel (same for the whole block)
+    const int dx = box_lo + (int)threadIdx.x;   // my offset in its box
+    const int dy = box_lo + (int)threadIdx.y;
+    const int dz = box_lo + (int)threadIdx.z;
+    const int i = dense_index(v.x + dx, v.y + dy, v.z + dz, origin, size);
+
+    if (atomicCAS(&flag[i], 0u, 1u) == 0u) {    // first thread to reach this cell
+        const unsigned int slot = atomicAdd(count, 1u);
+        list[slot] = i;
+    }
+
+    if (dx == 0 && dy == 0 && dz == 0) occ_grid[i] = 1;   // the voxel itself, for the heat step
+
+    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+        // Same arithmetic as the CPU's to_center() and (half + inflation_radius_).
+        double* b = bounds + 6 * blockIdx.x;
+        const double cx = v.x * res + half, cy = v.y * res + half, cz = v.z * res + half;
+        b[0] = cx - half_plus_inflation; b[1] = cy - half_plus_inflation; b[2] = cz - half_plus_inflation;
+        b[3] = cx + half_plus_inflation; b[4] = cy + half_plus_inflation; b[5] = cz + half_plus_inflation;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4b, part 1: narrow band. One thread per (inflated cell, band offset). Every heat cell lies
+// within [band_lo, band_hi] of some inflated cell (+-2 with the defaults), so marking the
+// non-inflated cells of each band gives a duplicate-free superset of the heat cells.
+// ---------------------------------------------------------------------------------------------
+__global__ void band_kernel(const int* infl_list, int n_infl, int band_lo, int band_side,
+                            int3 size, const unsigned int* infl_flag, unsigned int* cand_flag,
+                            int* cand_list, unsigned int* cand_count) {
+    const int per = band_side * band_side * band_side;
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)n_infl * per) return;        // spare threads in the last block
+    const int o = (int)(t % per);
+    const int dx = band_lo + o % band_side;     // dx fastest: neighbouring threads, neighbouring cells
+    const int dy = band_lo + (o / band_side) % band_side;
+    const int dz = band_lo + o / (band_side * band_side);
+    const int i = infl_list[t / per] + dx + size.x * (dy + size.y * dz);
+
+    if (infl_flag[i]) return;                   // inflated cells get no heat
+    if (atomicCAS(&cand_flag[i], 0u, 1u) == 0u) {
+        const unsigned int slot = atomicAdd(cand_count, 1u);
+        cand_list[slot] = i;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4b, part 2: heat (gather). One thread per candidate cell. The CPU takes the max of
+// 1 - d/heat_radius over every occupied voxel within reach; that falls as d grows, so the max is
+// the value from the NEAREST occupied voxel. Each thread therefore scans its neighbourhood for
+// the smallest squared offset, then evaluates the CPU's formula once, in double, the same way.
+// The candidate count is only known on the GPU, so threads loop over the list (grid-stride).
+// ---------------------------------------------------------------------------------------------
+__global__ void heat_kernel(const int* cand_list, const unsigned int* cand_count, int heat_lo,
+                            int heat_hi, int3 size, const unsigned char* occ_grid, double res,
+                            double half_plus_inflation, double heat_radius, int* heat_idx,
+                            float* heat_val, unsigned int* heat_count) {
+    const unsigned int n = *cand_count;
+    for (unsigned int t = blockIdx.x * blockDim.x + threadIdx.x; t < n;
+         t += gridDim.x * blockDim.x) {
+        const int i = cand_list[t];
+        // An occupied voxel v reaches this cell if (cell - v) lies in [heat_lo, heat_hi] on every
+        // axis, i.e. v = cell + o with o in [-heat_hi, -heat_lo].
+        int best = INT_MAX;
+        for (int dz = -heat_hi; dz <= -heat_lo; ++dz)
+            for (int dy = -heat_hi; dy <= -heat_lo; ++dy) {
+                const int row = i + size.x * (dy + size.y * dz);
+                for (int dx = -heat_hi; dx <= -heat_lo; ++dx)
+                    if (occ_grid[row + dx]) best = min(best, dx * dx + dy * dy + dz * dz);
+            }
+        if (best == INT_MAX) continue;          // nothing in reach
+
+        // CPU: d = |centre(cell) - centre(v)| - (half + inflation). The offsets are multiples of
+        // res, so the squared distance is exact and sqrt rounds the same as on the CPU.
+        const double d = sqrt(best * res * res) - half_plus_inflation;
+        if (d >= heat_radius) continue;
+        const double h = fmax(0.0, fmin(1.0, 1.0 - d / heat_radius));
+        const unsigned int slot = atomicAdd(heat_count, 1u);
+        heat_idx[slot] = i;
+        heat_val[slot] = static_cast<float>(h);
+    }
+}
 
 SparseVoxelGrid::SparseVoxelGrid(double resolution, double inflation_radius)
     : voxel_resolution_(resolution), inflation_radius_(inflation_radius),
-      kd_adaptor_(nullptr), kdtree_(nullptr) {}
+      kd_adaptor_(nullptr), kdtree_(nullptr), gpu_(std::make_unique<GpuBuffers>()) {}
 
-void SparseVoxelGrid::update_from_scan(const Eigen::Vector3d& sensor_origin,
-                                       const std::vector<Eigen::Vector3d>& hits) {
-    last_sensor_origin_ = sensor_origin;
-    changed_cells_.clear();
-    if (!accumulate_) {
-        free_voxels_.clear();
-        occupied_voxels_raw_.clear();
-        occupied_dirty_ = true;
-        frontier_valid_ = false;
-    }
+SparseVoxelGrid::~SparseVoxelGrid() = default;
+SparseVoxelGrid::SparseVoxelGrid(SparseVoxelGrid&&) noexcept = default;
+SparseVoxelGrid& SparseVoxelGrid::operator=(SparseVoxelGrid&&) noexcept = default;
 
-    // 1. Sweep the beams. Each traversed cell is measured-empty, so it becomes FREE and any
-    //    occupancy recorded there previously is cleared -- that is what keeps an
-    //    accumulated map from filling up with ghosts of things that have moved.
-    //    Sweeping past map_window_radius_ is pure waste: prune_to_window() deletes everything
-    //    out there within ten scans, so those cells are walked, hashed, inserted and then
-    //    dropped without ever being read. It stays invisible while beams are sparse and becomes
-    //    the dominant cost when they are not -- the walk is per BEAM, so it scales with angular
-    //    resolution, and it runs in the planner's process on the same single thread as the 50 Hz
-    //    dispatch timer. Measured going from 3.0 to 1.5 deg rings (2360 -> 9440 beams/scan) with
-    //    a 70 m sensor range against a 25 m window: 1.89 -> 7.55 M cell-ops/s, and dispatch
-    //    collapsed from ~45 Hz to 7.4 Hz while the planner itself still finished in 9 ms.
-    //    Clamping the sweep to the window cuts that to 3.30 M/s and discards nothing that is kept.
-    const double window_sq = map_window_radius_ * map_window_radius_;
-    COAST_PHASE_START(Compute, "1 raycast");
-    for (const auto& hit : hits) {
-        const Eigen::Vector3d ray = hit - sensor_origin;
-        const double len_sq = ray.squaredNorm();
-        if (len_sq > window_sq && len_sq > 0.0) {
-            raycast_mark_free(sensor_origin,
-                              sensor_origin + ray * (map_window_radius_ / std::sqrt(len_sq)));
-        } else {
-            raycast_mark_free(sensor_origin, hit);
-        }
-    }
-    COAST_PHASE_STOP(Compute, "1 raycast");
-
-    // 2. Returns are OCCUPIED, and win over freedom: a beam grazing the corner of a cell
-    //    where another beam terminated must not clear it. Returns beyond the window are skipped
-    //    for the same reason the sweep is clamped -- they would be pruned before being read.
-    //
-    // The depth fill (occupancy_thickness_) runs from HERE, and only for returns that are NEW.
-    // That gate is what makes it affordable: the shadow behind a return does not change between
-    // scans, so re-walking it for every already-known hit is pure repetition. On a 6480-return
-    // scan the unconditional version cost +31% on update_from_scan -- the component that was
-    // already starving the 50 Hz dispatch loop -- while gating it on new occupancy makes the
-    // cost proportional to how much of the map is actually new, which in an accumulating map
-    // decays to near nothing after the first few scans. Pruning removes the hit along with its
-    // shadow, so a cell re-entering the window is re-inserted as new and refills correctly.
-    COAST_PHASE_START(Compute, "2 mark returns");
-    const double fill_step = 0.5 * voxel_resolution_;
-    const int fill_steps = occupancy_thickness_ > 0.0
-        ? static_cast<int>(std::ceil(occupancy_thickness_ / fill_step)) : 0;
-
-    for (const auto& hit : hits) {
-        if ((hit - sensor_origin).squaredNorm() > window_sq) continue;
-        const Eigen::Vector3i idx = to_index(hit);
-        if (free_voxels_.erase(idx)) changed_cells_.push_back(idx);
-        const bool new_hit = occupied_voxels_raw_.insert(idx).second;
-        if (new_hit) {
-            changed_cells_.push_back(idx);
-            occupied_dirty_ = true;
-        }
-        // NOT gated on new_hit. Gating there was tried and reverted: a later vantage sees the
-        // same surface at a different angle, so its shadow covers DIFFERENT cells, and skipping
-        // already-known returns left interior cells permanently open (the trunk test caught it).
-
-        // GIVE THE RETURN DEPTH.
-        //
-        // A beam deposits occupancy in exactly the cell it ends in and nothing past it, so the
-        // far side of the object it just hit is sensor shadow: never observed, hence UNKNOWN,
-        // and UNKNOWN is not blocked. Inflation covers most of a trunk from a densely-sampled
-        // near surface -- measured 18 of 20 interior cells on a 1.3 m trunk -- but not the
-        // deepest cells, and a corridor built in that shadow is clipped by nothing and may
-        // reach ~0.5 m into solid wood against a 0.49 m hull.
-        //
-        // STOP AT MEASURED-FREE. If a beam has been through a cell it is empty, and inference
-        // from a neighbouring return must never overrule a measurement -- that rule is what
-        // keeps a swept gap behind a thin obstacle open instead of walling off a real route.
-        // free_voxels_ already holds this scan's sweep, because step 1 ran first.
-        if (fill_steps == 0) continue;
-        const Eigen::Vector3d ray = hit - sensor_origin;
-        const double len = ray.norm();
-        if (len < 1e-9) continue;
-        const Eigen::Vector3d dir = ray / len;
-        Eigen::Vector3i last_idx = idx;
-        for (int k = 1; k <= fill_steps; ++k) {
-            const Eigen::Vector3d p = hit + dir * (k * fill_step);
-            if ((p - sensor_origin).squaredNorm() > window_sq) break;
-            const Eigen::Vector3i c = to_index(p);
-            if (c == last_idx) continue;      // half-res sampling revisits cells; skip cheaply
-            last_idx = c;
-            if (free_voxels_.find(c) != free_voxels_.end()) break;
-            if (occupied_voxels_raw_.insert(c).second) {
-                changed_cells_.push_back(c);
-                occupied_dirty_ = true;
-            }
-        }
-    }
-    COAST_PHASE_STOP(Compute, "2 mark returns");
-
-    // 3. Bound memory and query cost. Pruning walks the whole map, so amortise it rather
-    //    than paying it inside every 10 Hz callback.
-    if (accumulate_ && ++scans_since_prune_ >= kScansPerPrune) {
-        COAST_PHASE_START(Compute, "3 prune");
-        prune_to_window(sensor_origin);
-        COAST_PHASE_STOP(Compute, "3 prune");
-        scans_since_prune_ = 0;
-        frontier_valid_ = false;   // wholesale removal, incremental update cannot cover it
-    }
-
-    // 4. Derived structures (inflated set / continuous bounds / KD-tree) follow occupancy.
-    // 4. Derived structures (inflated set / continuous bounds / KD-tree) are a pure function of
-    //    occupied_voxels_raw_, so they only need rebuilding when THAT changed. Rebuilding
-    //    unconditionally was the dominant per-scan cost once the map got dense: the rebuild
-    //    stamps a 5x5x5 inflation box per occupied voxel and then builds a KD-tree over the
-    //    result, so at ~3400 occupied cells in the window it was ~425k hash inserts plus a
-    //    425k-point tree, every scan, in the planner's process on the 50 Hz dispatch thread.
-    //    It never showed up in the shakeout world (a handful of pillars) and became the wall in
-    //    a 163-trunk forest.
-    //
-    //    Free-space changes are frequent, but OCCUPANCY changes are not: in a static scene most
-    //    scans re-hit cells already known solid, and insert() reports no change. Skipping the
-    //    rebuild then is exact, not an approximation -- there is nothing new to derive.
-    if (occupied_dirty_) {
-        rebuild_derived_from_occupied();
-        occupied_dirty_ = false;
-    }
-
-    // 5. Frontier is computed lazily on demand -- see get_unknown_frontier().
-    frontier_dirty_ = true;
-}
-
-void SparseVoxelGrid::prune_to_window(const Eigen::Vector3d& sensor_origin) {
-    const double r2 = map_window_radius_ * map_window_radius_;
-    auto out_of_window = [&](const Eigen::Vector3i& idx) {
-        return (to_center(idx) - sensor_origin).squaredNorm() > r2;
-    };
-    for (auto it = free_voxels_.begin(); it != free_voxels_.end();) {
-        it = out_of_window(*it) ? free_voxels_.erase(it) : std::next(it);
-    }
-    for (auto it = occupied_voxels_raw_.begin(); it != occupied_voxels_raw_.end();) {
-        if (out_of_window(*it)) { it = occupied_voxels_raw_.erase(it); occupied_dirty_ = true; }
-        else { ++it; }
-    }
-}
-
-void SparseVoxelGrid::rebuild_derived_from_occupied() {
-    COAST_PHASE_START(Compute, "4a inflation");
+// Steps 4a + 4b on the GPU. Fills occupied_voxels_inflated_, continuous_inflated_bounds_ and
+// heat_ from occupied_voxels_raw_, exactly as the CPU's rebuild_derived_from_occupied() does.
+void SparseVoxelGrid::rebuild_on_gpu() {
     occupied_voxels_inflated_.clear();
     continuous_inflated_bounds_.clear();
-    continuous_inflated_bounds_.reserve(occupied_voxels_raw_.size());
+    heat_.clear();
+    if (occupied_voxels_raw_.empty()) return;   // a 0-block launch is an error
+    if (!gpu_) gpu_ = std::make_unique<GpuBuffers>();   // e.g. after being moved from
+    GpuBuffers& g = *gpu_;
 
     const double half = voxel_resolution_ / 2.0;
-    for (const auto& idx : occupied_voxels_raw_) {
-        const Eigen::Vector3d c = to_center(idx);
-        const Eigen::Vector3d lo = c - Eigen::Vector3d::Constant(half + inflation_radius_);
-        const Eigen::Vector3d hi = c + Eigen::Vector3d::Constant(half + inflation_radius_);
-        continuous_inflated_bounds_.emplace_back(lo, hi);
+    const double hpi = half + inflation_radius_;
+    const bool want_heat = heat_radius_ > 0.0;
+    // The CPU's boxes are to_index(centre -/+ reach) around each voxel. Their offsets are the same
+    // for every voxel, so take them once from voxel 0. With the defaults: inflation [-2, 2],
+    // heat [-4, 4].
+    const Eigen::Vector3d c0 = to_center(Eigen::Vector3i::Zero());
+    const int box_lo = to_index(c0 - Eigen::Vector3d::Constant(hpi)).x();
+    const int box_hi = to_index(c0 + Eigen::Vector3d::Constant(hpi)).x();
+    const int side = box_hi - box_lo + 1;
+    const double reach = hpi + heat_radius_;
+    const int heat_lo = to_index(c0 - Eigen::Vector3d::Constant(reach)).x();
+    const int heat_hi = to_index(c0 + Eigen::Vector3d::Constant(reach)).x();
+    // A heat cell is at most (heat - inflation) beyond the inflation box, so that is the band.
+    const int band_lo = heat_lo - box_lo, band_hi = heat_hi - box_hi;
+    const int band_side = band_hi - band_lo + 1;
+    // The dense box must hold every cell any kernel touches: heat candidates reach heat_hi from
+    // a voxel, and the heat kernel reads heat_hi beyond a candidate.
+    const int margin = want_heat ? 2 * std::max(heat_hi, -heat_lo) : std::max(box_hi, -box_lo);
 
-        const Eigen::Vector3i a = to_index(lo);
-        const Eigen::Vector3i b = to_index(hi);
-        for (int x = a.x(); x <= b.x(); ++x)
-            for (int y = a.y(); y <= b.y(); ++y)
-                for (int z = a.z(); z <= b.z(); ++z)
-                    occupied_voxels_inflated_.insert(Eigen::Vector3i(x, y, z));
+    // --- pack occupied voxels + bounding box (one pass over the CPU set) ---
+    COAST_PHASE_START(Compute, "4ab pack");
+    constexpr int INF = std::numeric_limits<int>::max();
+    constexpr int NEG_INF = std::numeric_limits<int>::lowest();
+    int3 lo = make_int3(INF, INF, INF), hi = make_int3(NEG_INF, NEG_INF, NEG_INF);
+    g.occ_list.clear();
+    g.occ_list.reserve(occupied_voxels_raw_.size());
+    for (const auto& v : occupied_voxels_raw_) {
+        g.occ_list.push_back(make_int3(v.x(), v.y(), v.z()));
+        lo.x = std::min(lo.x, v.x()); lo.y = std::min(lo.y, v.y()); lo.z = std::min(lo.z, v.z());
+        hi.x = std::max(hi.x, v.x()); hi.y = std::max(hi.y, v.y()); hi.z = std::max(hi.z, v.z());
     }
-    COAST_PHASE_STOP(Compute, "4a inflation");
+    const int n_occ = static_cast<int>(g.occ_list.size());
+    const int3 origin = make_int3(lo.x - margin, lo.y - margin, lo.z - margin);
+    const int3 size = make_int3(hi.x - lo.x + 1 + 2 * margin,
+                                hi.y - lo.y + 1 + 2 * margin,
+                                hi.z - lo.z + 1 + 2 * margin);
+    const size_t n_cells = static_cast<size_t>(size.x) * size.y * size.z;
+    COAST_PHASE_STOP(Compute, "4ab pack");
 
-    // Proximity field, stamped in the SAME pass so it costs one extra shell rather than a
-    // second sweep of the map. Only the cells between the inflated boundary and heat_radius_
-    // beyond it get an entry: anything closer is untraversable, anything further is free.
-    //
-    // Combined with max() rather than summed. Heat is "how close is the nearest obstacle",
-    // which is a property of the cell, not a tally of its neighbours -- adding contributions
-    // would make a cell between two distant trunks look worse than one grazing a single trunk,
-    // which is the opposite of what a clearance cost should say.
-    COAST_PHASE_START(Compute, "4b heat");
-    heat_.clear();
-    if (heat_radius_ > 0.0) {
-        const double halo = inflation_radius_ + heat_radius_;
-        for (const auto& idx : occupied_voxels_raw_) {
-            const Eigen::Vector3d c = to_center(idx);
-            const Eigen::Vector3i a = to_index(c - Eigen::Vector3d::Constant(half + halo));
-            const Eigen::Vector3i b = to_index(c + Eigen::Vector3d::Constant(half + halo));
-            for (int x = a.x(); x <= b.x(); ++x) {
-                for (int y = a.y(); y <= b.y(); ++y) {
-                    for (int z = a.z(); z <= b.z(); ++z) {
-                        const Eigen::Vector3i cell(x, y, z);
-                        // Inside the inflated set the cell is untraversable; no heat needed.
-                        if (occupied_voxels_inflated_.count(cell)) { continue; }
-                        // Measure from the INFLATED BOUNDARY, not the obstacle centre. The
-                        // inflated set is stamped as a box reaching (half + inflation_radius_)
-                        // from the centre, so subtracting inflation_radius_ alone leaves every
-                        // non-inflated cell already at d >= heat_radius_ and the field comes out
-                        // silently EMPTY -- the two measures have to share an origin.
-                        const double d = (to_center(cell) - c).norm()
-                                       - (half + inflation_radius_);
-                        if (d >= heat_radius_) { continue; }
-                        // Linear falloff, clamped to [0, 1]. Squared falloff was considered but
-                        // linear keeps the gradient non-zero right out to the rim, which is where
-                        // the search most needs a reason to pick the wider gap.
-                        const float h = static_cast<float>(
-                            std::max(0.0, std::min(1.0, 1.0 - d / heat_radius_)));
-                        auto it = heat_.find(cell);
-                        if (it == heat_.end()) { heat_.emplace(cell, h); }
-                        else if (h > it->second) { it->second = h; }
-                    }
-                }
-            }
-        }
-    }
-    COAST_PHASE_STOP(Compute, "4b heat");
+    // --- copy in, clear ---
+    COAST_PHASE_START(Copy, "4ab copy in + clear");
+    g.reserve(n_occ, n_cells);
+    CUDA_CHECK(cudaMemcpy(g.d_occ, g.occ_list.data(), n_occ * sizeof(int3), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(g.d_occ_grid, 0, n_cells * sizeof(unsigned char)));
+    CUDA_CHECK(cudaMemset(g.d_infl_flag, 0, n_cells * sizeof(unsigned int)));
+    if (want_heat) CUDA_CHECK(cudaMemset(g.d_cand_flag, 0, n_cells * sizeof(unsigned int)));
+    CUDA_CHECK(cudaMemset(g.d_counts, 0, 3 * sizeof(unsigned int)));
+    COAST_PHASE_STOP(Copy, "4ab copy in + clear");
 
-    COAST_PHASE_START(Compute, "4c kd-tree");
-    rebuild_kdtree();
-    COAST_PHASE_STOP(Compute, "4c kd-tree");
-}
+    // --- 4a: one launch, n_occ blocks x side^3 threads ---
+    COAST_PHASE_START(Compute, "4a inflate kernel");
+    inflate_kernel<<<n_occ, dim3(side, side, side)>>>(g.d_occ, origin, size, box_lo, g.d_occ_grid,
+                                                       g.d_infl_flag, g.d_infl_list, g.d_counts,
+                                                       g.d_bounds, voxel_resolution_, half, hpi);
+    CUDA_CHECK(cudaGetLastError());
+    unsigned int n_infl = 0;   // needed on the host to size the band launch (also waits for 4a)
+    CUDA_CHECK(cudaMemcpy(&n_infl, g.d_counts, sizeof(unsigned int), cudaMemcpyDeviceToHost));
+    COAST_PHASE_STOP(Compute, "4a inflate kernel");
 
-void SparseVoxelGrid::raycast_mark_free(const Eigen::Vector3d& origin,
-                                        const Eigen::Vector3d& endpoint) {
-    Eigen::Vector3d d = endpoint - origin;
-    const double len = d.norm();
-    if (len < 1e-9) return;
-    d /= len;
+    unsigned int counts[3] = {n_infl, 0, 0};
+    if (want_heat) {
+        // --- 4b part 1: narrow band of candidate cells ---
+        COAST_PHASE_START(Compute, "4b band kernel");
+        const long n_threads = static_cast<long>(n_infl) * band_side * band_side * band_side;
+        const int block = 256;
+        band_kernel<<<static_cast<unsigned int>((n_threads + block - 1) / block), block>>>(
+            g.d_infl_list, static_cast<int>(n_infl), band_lo, band_side, size, g.d_infl_flag,
+            g.d_cand_flag, g.d_cand_list, g.d_counts + 1);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        COAST_PHASE_STOP(Compute, "4b band kernel");
 
-    Eigen::Vector3i cur = to_index(origin);
-    const Eigen::Vector3i end = to_index(endpoint);
-    if (cur == end) return;
-
-    // Amanatides & Woo: tMax[i] is the ray parameter (in metres, since d is normalised) at
-    // which the ray crosses the next voxel boundary on axis i; tDelta[i] is the spacing
-    // between successive crossings on that axis.
-    int step[3];
-    double tMax[3], tDelta[3];
-    const double kInf = std::numeric_limits<double>::infinity();
-    for (int i = 0; i < 3; ++i) {
-        if (d[i] > 0.0) {
-            step[i] = 1;
-            tMax[i] = ((cur[i] + 1) * voxel_resolution_ - origin[i]) / d[i];
-            tDelta[i] = voxel_resolution_ / d[i];
-        } else if (d[i] < 0.0) {
-            step[i] = -1;
-            tMax[i] = (cur[i] * voxel_resolution_ - origin[i]) / d[i];
-            tDelta[i] = -voxel_resolution_ / d[i];
-        } else {
-            step[i] = 0;
-            tMax[i] = kInf;
-            tDelta[i] = kInf;
-        }
+        // --- 4b part 2: heat, one thread per candidate (count read on the GPU) ---
+        COAST_PHASE_START(Compute, "4b heat kernel");
+        // Enough threads to fill the GPU once; each loops over candidates if there are more.
+        int sms = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+        heat_kernel<<<sms * 6, 256>>>(g.d_cand_list, g.d_counts + 1, heat_lo, heat_hi, size,
+                                      g.d_occ_grid, voxel_resolution_, hpi, heat_radius_,
+                                      g.d_heat_idx, g.d_heat_val, g.d_counts + 2);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        COAST_PHASE_STOP(Compute, "4b heat kernel");
     }
 
-    // Bound the walk: a malformed ray must never spin here inside a 10 Hz callback.
-    const int max_steps = static_cast<int>(len / voxel_resolution_) + 4;
-    for (int n = 0; n < max_steps && cur != end; ++n) {
-        // Only a cell that was NOT already free represents new information. With an
-        // accumulated map the overwhelming majority of swept cells are re-confirmations, so
-        // tracking just the genuine transitions is what makes the incremental frontier
-        // update cheap -- a few hundred cells per scan instead of the whole free set.
-        if (free_voxels_.insert(cur).second) {
-            changed_cells_.push_back(cur);
-        }
-        if (occupied_voxels_raw_.erase(cur)) {   // measured through it -> it is not solid
-            occupied_dirty_ = true;
-            changed_cells_.push_back(cur);
-        }
-
-        int axis = (tMax[0] < tMax[1]) ? ((tMax[0] < tMax[2]) ? 0 : 2)
-                                       : ((tMax[1] < tMax[2]) ? 1 : 2);
-        if (tMax[axis] > len) break;   // stepped past the return point
-        cur[axis] += step[axis];
-        tMax[axis] += tDelta[axis];
+    // --- copy out ---
+    COAST_PHASE_START(Copy, "4ab copy out");
+    CUDA_CHECK(cudaMemcpy(counts, g.d_counts, 3 * sizeof(unsigned int), cudaMemcpyDeviceToHost));
+    g.infl_list.resize(counts[0]);
+    g.bounds.resize(6 * static_cast<size_t>(n_occ));
+    g.heat_idx.resize(counts[2]);
+    g.heat_val.resize(counts[2]);
+    CUDA_CHECK(cudaMemcpy(g.infl_list.data(), g.d_infl_list, counts[0] * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(g.bounds.data(), g.d_bounds, g.bounds.size() * sizeof(double), cudaMemcpyDeviceToHost));
+    if (counts[2] > 0) {
+        CUDA_CHECK(cudaMemcpy(g.heat_idx.data(), g.d_heat_idx, counts[2] * sizeof(int), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g.heat_val.data(), g.d_heat_val, counts[2] * sizeof(float), cudaMemcpyDeviceToHost));
     }
-}
+    COAST_PHASE_STOP(Copy, "4ab copy out");
 
-void SparseVoxelGrid::compute_unknown_frontier() const {
-    static const Eigen::Vector3i kNeighbors[6] = {
-        Eigen::Vector3i( 1, 0, 0), Eigen::Vector3i(-1, 0, 0),
-        Eigen::Vector3i( 0, 1, 0), Eigen::Vector3i( 0,-1, 0),
-        Eigen::Vector3i( 0, 0, 1), Eigen::Vector3i( 0, 0,-1)
+    // --- unpack into the structures the front end reads ---
+    auto world = [&](int i) {
+        return Eigen::Vector3i(origin.x + i % size.x, origin.y + (i / size.x) % size.y,
+                               origin.z + i / (size.x * size.y));
     };
-
-    // A cell is on the frontier if it is UNKNOWN, touches measured-free space, and is not a
-    // "pinhole". Pinholes exist because the beam pattern is angular: past ~9.5 m (3 deg
-    // beams, 0.5 m voxels) neighbouring beams are more than a voxel apart, leaving unsampled
-    // cells BETWEEN them. Those are not a boundary of knowledge -- the space really was swept
-    // -- so a candidate ringed by free cells is rejected.
-    constexpr int kMaxFreeNeighborsForFrontier = 2;
-    const double fr2 = frontier_radius_ * frontier_radius_;
-    const Eigen::Vector3d focus = has_frontier_focus_ ? frontier_focus_ : last_sensor_origin_;
-
-    auto in_region = [&](const Eigen::Vector3i& idx) {
-        return frontier_radius_ <= 0.0 || (to_center(idx) - focus).squaredNorm() <= fr2;
-    };
-    auto classify = [&](const Eigen::Vector3i& idx) {
-        // Returns true if idx belongs on the frontier.
-        if (free_voxels_.count(idx) || occupied_voxels_raw_.count(idx)) return false;
-        if (!in_region(idx)) return false;
-        int free_neighbors = 0;
-        for (const auto& n : kNeighbors) if (free_voxels_.count(idx + n)) ++free_neighbors;
-        return free_neighbors > 0 && free_neighbors <= kMaxFreeNeighborsForFrontier;
-    };
-
-    // --- Incremental path -------------------------------------------------------------
-    // Only cells that actually changed state this scan, and their immediate neighbours, can
-    // have changed frontier membership. With an accumulated map that is a few hundred cells
-    // rather than the entire free set, which is the difference between ~0.5 ms and ~10 ms.
-    if (frontier_valid_ && !changed_cells_.empty()) {
-        for (const auto& c : changed_cells_) {
-            frontier_set_.erase(c);
-            if (classify(c)) frontier_set_.insert(c);
-            for (const auto& n : kNeighbors) {
-                const Eigen::Vector3i nb = c + n;
-                frontier_set_.erase(nb);
-                if (classify(nb)) frontier_set_.insert(nb);
-            }
-        }
-    } else {
-        // --- Full rebuild (first call, or after a prune removed cells wholesale) -------
-        // Counts free neighbours DURING discovery -- each adjacent free cell contributes one
-        // increment -- so a candidate is classified without ever re-probing its neighbourhood.
-        // (Using classify() here instead costs ~8x more probes per free cell.)
-        std::unordered_map<Eigen::Vector3i, int, Vector3iHash> counts;
-        counts.reserve(free_voxels_.size() / 4);
-        for (const auto& f : free_voxels_) {
-            if (!in_region(f)) continue;
-            for (const auto& n : kNeighbors) {
-                const Eigen::Vector3i nb = f + n;
-                if (free_voxels_.count(nb)) continue;
-                if (occupied_voxels_raw_.count(nb)) continue;
-                ++counts[nb];
-            }
-        }
-        frontier_set_.clear();
-        frontier_set_.reserve(counts.size());
-        for (const auto& e : counts) {
-            if (e.second > kMaxFreeNeighborsForFrontier) continue;   // pinhole
-            frontier_set_.insert(e.first);
-        }
-        frontier_valid_ = true;
+    COAST_PHASE_START(Compute, "4a unpack");
+    occupied_voxels_inflated_.reserve(counts[0]);
+    for (const int i : g.infl_list) occupied_voxels_inflated_.insert(world(i));
+    continuous_inflated_bounds_.reserve(n_occ);   // same order as the CPU: iteration order of the set
+    for (int k = 0; k < n_occ; ++k) {
+        const double* b = &g.bounds[6 * k];
+        continuous_inflated_bounds_.emplace_back(Eigen::Vector3d(b[0], b[1], b[2]),
+                                                 Eigen::Vector3d(b[3], b[4], b[5]));
     }
+    COAST_PHASE_STOP(Compute, "4a unpack");
 
-    unknown_frontier_.clear();
-    unknown_frontier_.reserve(frontier_set_.size());
-    for (const auto& idx : frontier_set_) {
-        if (!in_region(idx)) continue;   // focus may have moved since insertion
-        unknown_frontier_.push_back(to_center(idx));
-    }
-}
-
-double SparseVoxelGrid::heat_at(const Eigen::Vector3i& idx) const {
-    if (heat_.empty()) { return 0.0; }
-    auto it = heat_.find(idx);
-    return it == heat_.end() ? 0.0 : static_cast<double>(it->second);
-}
-
-bool SparseVoxelGrid::is_free(const Eigen::Vector3i& idx) const {
-    return free_voxels_.count(idx) > 0;
-}
-
-bool SparseVoxelGrid::is_unknown(const Eigen::Vector3i& idx) const {
-    return free_voxels_.count(idx) == 0 && occupied_voxels_raw_.count(idx) == 0;
-}
-
-void SparseVoxelGrid::update_from_obstacles(const std::vector<ObstacleBox>& obstacles) {
-    // Clear old data
-    occupied_voxels_inflated_.clear();
-    occupied_voxels_raw_.clear();
-    continuous_inflated_bounds_.clear();
-    inflated_centers_.clear();
-
-    for (const auto& obstacle : obstacles) {
-        // Inflated bounds
-        Eigen::Vector3d inflated_min = obstacle.min.array() - inflation_radius_;
-        Eigen::Vector3d inflated_max = obstacle.max.array() + inflation_radius_;
-
-        // Save the continuous inflated bounds for the LoS smoother
-        continuous_inflated_bounds_.emplace_back(inflated_min, inflated_max);
-
-        // Convert to voxel indices (floor division)
-        Eigen::Vector3i inf_min_idx(
-            static_cast<int>(std::floor(inflated_min.x() / voxel_resolution_)),
-            static_cast<int>(std::floor(inflated_min.y() / voxel_resolution_)),
-            static_cast<int>(std::floor(inflated_min.z() / voxel_resolution_))
-        );
-        Eigen::Vector3i inf_max_idx(
-            static_cast<int>(std::floor(inflated_max.x() / voxel_resolution_)),
-            static_cast<int>(std::floor(inflated_max.y() / voxel_resolution_)),
-            static_cast<int>(std::floor(inflated_max.z() / voxel_resolution_))
-        );
-
-        // Raw (non-inflated) bounds
-        Eigen::Vector3i raw_min_idx(
-            static_cast<int>(std::floor(obstacle.min.x() / voxel_resolution_)),
-            static_cast<int>(std::floor(obstacle.min.y() / voxel_resolution_)),
-            static_cast<int>(std::floor(obstacle.min.z() / voxel_resolution_))
-        );
-        Eigen::Vector3i raw_max_idx(
-            static_cast<int>(std::floor(obstacle.max.x() / voxel_resolution_)),
-            static_cast<int>(std::floor(obstacle.max.y() / voxel_resolution_)),
-            static_cast<int>(std::floor(obstacle.max.z() / voxel_resolution_))
-        );
-
-        // Fill inflated voxels
-        for (int x = inf_min_idx.x(); x <= inf_max_idx.x(); ++x) {
-            for (int y = inf_min_idx.y(); y <= inf_max_idx.y(); ++y) {
-                for (int z = inf_min_idx.z(); z <= inf_max_idx.z(); ++z) {
-                    occupied_voxels_inflated_.insert(Eigen::Vector3i(x, y, z));
-                }
-            }
-        }
-
-        // Fill raw voxels
-        for (int x = raw_min_idx.x(); x <= raw_max_idx.x(); ++x) {
-            for (int y = raw_min_idx.y(); y <= raw_max_idx.y(); ++y) {
-                for (int z = raw_min_idx.z(); z <= raw_max_idx.z(); ++z) {
-                    occupied_voxels_raw_.insert(Eigen::Vector3i(x, y, z));
-                }
-            }
-        }
-    }
-
-    // This path builds the derived structures itself, so nothing is left pending.
-    occupied_dirty_ = false;
-    rebuild_kdtree();
-}
-
-void SparseVoxelGrid::rebuild_kdtree() {
-    inflated_centers_.clear();
-    inflated_centers_.reserve(occupied_voxels_inflated_.size());
-    for (const auto& idx : occupied_voxels_inflated_) {
-        Eigen::Vector3d pt = idx.cast<double>() * voxel_resolution_
-                             + Eigen::Vector3d::Constant(voxel_resolution_ / 2.0);
-        inflated_centers_.push_back(pt);
-    }
-
-    if (!inflated_centers_.empty()) {
-        kd_adaptor_ = std::make_unique<Vector3dAdaptor>(inflated_centers_);
-        kdtree_ = std::make_unique<KDTreeType>(3, *kd_adaptor_, nanoflann::KDTreeSingleIndexAdaptorParams(10 /* max leaf */));
-        kdtree_->buildIndex();
-    } else {
-        kdtree_.reset();
-        kd_adaptor_.reset();
-    }
-}
-
-bool SparseVoxelGrid::is_occupied_inflated(const Eigen::Vector3i& idx) const {
-    return occupied_voxels_inflated_.count(idx) > 0;
-}
-
-bool SparseVoxelGrid::is_occupied_raw(const Eigen::Vector3i& idx) const {
-    return occupied_voxels_raw_.count(idx) > 0;
-}
-
-double SparseVoxelGrid::nearest_obstacle_distance(const Eigen::Vector3d& pt) const {
-    if (!kdtree_ || inflated_centers_.empty()) {
-        return std::numeric_limits<double>::infinity();
-    }
-    
-    double query_pt[3] = {pt.x(), pt.y(), pt.z()};
-    unsigned int out_index = 0;
-    double out_dist_sq = 0.0;
-    
-    kdtree_->knnSearch(&query_pt[0], 1, &out_index, &out_dist_sq);
-    return std::sqrt(out_dist_sq);
-}
-
-bool SparseVoxelGrid::is_occupied_radius(const Eigen::Vector3d& pt, double radius) const {
-    if (!kdtree_ || inflated_centers_.empty()) {
-        return false;
-    }
-    
-    double query_pt[3] = {pt.x(), pt.y(), pt.z()};
-    double search_radius = radius * radius; // nanoflann uses squared radius
-    std::vector<nanoflann::ResultItem<uint32_t, double>> ret_matches;
-    
-    nanoflann::SearchParameters params;
-    size_t nMatches = kdtree_->radiusSearch(&query_pt[0], search_radius, ret_matches, params);
-    
-    return nMatches > 0;
-}
-
-std::vector<Eigen::Vector3d> SparseVoxelGrid::get_obstacles_in_radius(const Eigen::Vector3d& pt, double radius) const {
-    std::vector<Eigen::Vector3d> result;
-    double search_radius_sq = radius * radius;
-    
-    // 1. Physical Obstacles
-    if (kdtree_ && !inflated_centers_.empty()) {
-        double query_pt[3] = {pt.x(), pt.y(), pt.z()};
-        std::vector<nanoflann::ResultItem<uint32_t, double>> ret_matches;
-        nanoflann::SearchParameters params;
-        
-        kdtree_->radiusSearch(&query_pt[0], search_radius_sq, ret_matches, params);
-        
-        result.reserve(ret_matches.size() + virtual_obstacles_.size());
-        for (const auto& match : ret_matches) {
-            result.push_back(inflated_centers_[match.first]);
-        }
-    } else {
-        result.reserve(virtual_obstacles_.size());
-    }
-
-    // 2. Unknown-space frontier -- OPT-IN, see set_frontier_blocks_corridors().
-    //
-    // The idea was that a corridor may only claim space actually measured empty, so the
-    // FREE/UNKNOWN boundary acts as a barrier exactly like a physical obstacle. In practice
-    // that is far too aggressive and it is OFF by default. Two reasons.
-    //
-    // It is inconsistent with the rest of the pipeline. A* is free to route THROUGH unknown
-    // space -- it only pays unknown_traversal_cost -- so the search commits to a path and the
-    // corridor builder then walls that same path in. The symptom is specific: the corridor
-    // around a waypoint the sensor has not swept yet collapses to ZERO width while every
-    // corridor behind it comes out full size. Measured on a straight 6.4 m leg, bounds
-    // (+y -y +z -z) were 2.010 2.010 0.000 0.000 with the frontier included and
-    // 3.394 0.625 2.010 2.010 with it excluded, on a bit-identical path.
-    //
-    // And the frontier is not the clean surface it sounds like. Beam divergence means that at
-    // range the swept-free region is a fan of thin lines with unsampled cells between them.
-    // compute_unknown_frontier() rejects those "pinholes", but only by counting FREE FACE
-    // neighbours -- and beam lines run diagonally, so a gap cell scores 1-2 by that metric and
-    // survives. Measured 679 surviving frontier cells within 0.75 m of one corridor axis, of
-    // which the modal cell had NINE free neighbours in its 26-neighbourhood: embedded in
-    // measured-free space, not on any boundary of knowledge.
-    //
-    // Safety against unknown space is handled where it belongs, and by mechanisms that do not
-    // depend on this one: A* pays unknown_traversal_cost to enter it, replan_loop re-checks the
-    // committed setpoints against the freshest map at 10 Hz, and the terminal-velocity logic in
-    // trajectory_planner.cpp sizes end-of-plan speed so the vehicle can brake inside the space
-    // it can actually see. For reference, SANDO builds its decomposition obstacle set from
-    // OCCUPIED voxels (getVecOccupied) and treats unknown-boundary inflation as a separately
-    // gated option -- it does not wall corridors off with unknown space either.
-    if (frontier_blocks_corridors_) {
-        for (const auto& f : get_unknown_frontier()) {
-            if ((f - pt).squaredNorm() <= search_radius_sq) {
-                result.push_back(f);
-            }
-        }
-    }
-
-    // 3. Virtual Obstacles (manual injection point; unused by the default pipeline)
-    for (const auto& v_obs : virtual_obstacles_) {
-        if ((v_obs - pt).squaredNorm() <= search_radius_sq) {
-            result.push_back(v_obs);
-        }
-    }
-
-    return result;
+    COAST_PHASE_START(Compute, "4b unpack");
+    heat_.reserve(counts[2]);
+    for (unsigned int k = 0; k < counts[2]; ++k) heat_.emplace(world(g.heat_idx[k]), g.heat_val[k]);
+    COAST_PHASE_STOP(Compute, "4b unpack");
 }
 
 } // namespace gpu

@@ -202,10 +202,11 @@ common/        shared by the tools below
   stats.hpp         mean / median / p95 / max
 live/
   voxelmap_live.cpp ROS 2 node: Livox PointCloud2 -> preprocessing -> voxel map, timed per scan
-coast_gpu/     GPU implementation (to be written), built when CUDA is found
-  include/voxel_grid_gpu.hpp  starts as a copy of coast_cpu's header, in namespace mapping::gpu
+coast_gpu/     GPU implementation, built when CUDA is found (namespace mapping::gpu)
+  include/voxel_grid_gpu.hpp  coast_cpu's header + the GPU state (GpuBuffers, kept opaque)
   include/eigen_safety_gpu.hpp  eigen_safety for nvcc's host pass only
-  src/voxel_grid_gpu.cu       starts as a copy of coast_cpu's voxel_grid.cpp
+  src/voxel_grid_gpu.cpp      the parts still on the CPU, compiled by g++ like coast_cpu
+  src/voxel_grid_gpu.cu       GPU code: buffers, kernels for inflation (4a) and heat (4b)
 bench/
   bench_cpu.cpp     replays a .cvms recording through the CPU voxel map, timed per scan
   bench_gpu.cpp     the same replay through the GPU voxel map
@@ -328,10 +329,38 @@ timing in long runs.
 
 ## GPU implementation
 
-`coast_gpu/` starts as a copy of the CPU map: `voxel_grid_gpu.cu` and `voxel_grid_gpu.hpp` are
-`coast_cpu`'s files with only the namespace (`trajectory_planner::mapping::gpu`) and include
-paths changed, so both classes can be linked side by side. Until the GPU work is written,
-`bench_gpu` therefore runs the CPU algorithm compiled by nvcc.
+`coast_gpu/` is a copy of the CPU map in namespace `trajectory_planner::mapping::gpu` (so both
+classes link side by side), with steps 4a and 4b of `rebuild_derived_from_occupied` moved to
+the GPU (`rebuild_on_gpu()`, `voxel_grid_gpu.cu`):
+
+| Kernel | One thread per | Does |
+|---|---|---|
+| `inflate_kernel` | cell of an occupied voxel's inflation box (block = one voxel, `dim3(5,5,5)`) | marks the dense inflated flags (`atomicCAS`), appends each new cell once to the inflated list, marks the occupancy grid, writes the voxel's continuous bounds |
+| `band_kernel` | (inflated cell, offset within +-2) | collects the non-inflated cells near the inflated set: a duplicate-free superset of the heat cells (the narrow band) |
+| `heat_kernel` | candidate cell (gather) | scans its neighbourhood for the nearest occupied voxel and evaluates the CPU's heat formula once, in double |
+
+All three work on one dense box around the occupied voxels (bounding box + 8-cell margin,
+recomputed every scan). The host packs `occupied_voxels_raw_` into an array, launches, copies the
+lists back and unpacks them into the `unordered_set` / `unordered_map` the front end reads.
+Raycasting, marking, pruning and the KD-tree are still on the CPU.
+
+Results are bit-identical to `coast_cpu` on every scan of both recordings (inflated set, heat
+values, continuous bounds, free and occupied sets), with heat on and off. The heat value matches
+exactly because the max over voxels equals the value from the nearest voxel, and the squared
+distance is an exact multiple of the resolution, so the CPU's double arithmetic is reproduced.
+
+Why `voxel_grid_gpu.cpp` exists: the same CPU code compiled through nvcc rounds differently from
+the g++-compiled baseline (Eigen takes different code paths under nvcc), which made the
+raycasting disagree with the CPU on about 40% of scans even before any GPU work. Keeping all
+CPU logic in a g++-compiled file removes that.
+
+Current results on `bench_open.cvms` (`sudo jetson_clocks`, 3 passes, 870 scans):
+
+| | CPU | GPU | Speedup |
+|---|---|---|---|
+| `update_from_scan` mean / p95 | 37.3 / 40.6 ms | 12.0 / 13.4 ms | 3.1x |
+| inflation + heat (4a + 4b), incl. copies and unpacking | 28.3 ms | 2.2 ms | 12.7x |
+| inflation + heat kernels only | 28.3 ms | 0.52 ms | ~55x |
 
 CMake builds `coast_voxelmap_gpu` and `bench_gpu` when it finds a CUDA compiler (on `PATH`,
 `$CUDACXX`, `-DCMAKE_CUDA_COMPILER`, or JetPack's `/usr/local/cuda/bin/nvcc`), for

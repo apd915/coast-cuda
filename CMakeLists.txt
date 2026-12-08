@@ -101,7 +101,11 @@ if(COAST_USE_CUDA AND CMAKE_CUDA_COMPILER)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   find_package(CUDAToolkit REQUIRED)
 
-  add_library(coast_voxelmap_gpu STATIC coast_gpu/src/voxel_grid_gpu.cu)
+  # voxel_grid_gpu.cpp: the CPU-side logic, compiled by g++ exactly like coast_cpu so it rounds
+  # identically (through nvcc, Eigen takes different code paths and the maps drift apart).
+  # voxel_grid_gpu.cu: GPU code only.
+  add_library(coast_voxelmap_gpu STATIC coast_gpu/src/voxel_grid_gpu.cpp
+                                        coast_gpu/src/voxel_grid_gpu.cu)
   target_include_directories(coast_voxelmap_gpu PUBLIC coast_gpu/include coast_cpu/deps)
   target_link_libraries(coast_voxelmap_gpu PUBLIC Eigen3::Eigen CUDA::cudart)
   # The same eigen_safety force-include as the CPU baseline, so host code is built alike;

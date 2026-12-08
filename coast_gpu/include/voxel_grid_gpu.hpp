@@ -58,9 +58,18 @@ using KDTreeType = nanoflann::KDTreeSingleIndexAdaptor<
 // ==========================================
 // SparseVoxelGrid (Incremental + KD-Tree)
 // ==========================================
+// GPU state (device buffers, capacities). Defined in voxel_grid_gpu.cu so this header stays plain
+// C++: bench_gpu.cpp and other g++-compiled code include it without seeing any CUDA types.
+struct GpuBuffers;
+
 class SparseVoxelGrid {
 public:
     explicit SparseVoxelGrid(double resolution = 1.0, double inflation_radius = 0.0);
+    // Declared here, defined in the .cu where GpuBuffers is complete. Movable, not copyable
+    // (as before: the KD-tree members were already move-only).
+    ~SparseVoxelGrid();
+    SparseVoxelGrid(SparseVoxelGrid&&) noexcept;
+    SparseVoxelGrid& operator=(SparseVoxelGrid&&) noexcept;
 
     /**
      * Incrementally updates the grid from a new set of obstacles.
@@ -368,6 +377,11 @@ private:
     std::vector<Eigen::Vector3d> inflated_centers_;
     std::unique_ptr<Vector3dAdaptor> kd_adaptor_;
     std::unique_ptr<KDTreeType> kdtree_;
+
+    /// Steps 4a + 4b on the GPU: fills occupied_voxels_inflated_, continuous_inflated_bounds_
+    /// and heat_ from occupied_voxels_raw_. See voxel_grid_gpu.cu.
+    void rebuild_on_gpu();
+    std::unique_ptr<GpuBuffers> gpu_;
 
     std::vector<Eigen::Vector3d> virtual_obstacles_;
 };
