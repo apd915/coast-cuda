@@ -264,6 +264,7 @@ state estimate instead.
 
 | Parameter | Default | Meaning |
 |---|---|---|
+| `gpu`, `cpu` | `true`, `false` | which implementations run on each scan (see the live demo below) |
 | `input_topic` | `/livox/lidar` | PointCloud2 input |
 | `min_range`, `max_range` | 0.1, 0 | metres; `max_range` 0 keeps everything |
 | `downsample_voxel` | 0 | metres; 0 disables |
@@ -272,10 +273,46 @@ state estimate instead.
 | `voxel_resolution`, `inflation_radius`, `heat_radius`, `map_window_radius`, `occupancy_thickness` | 0.5, 0.79, 1.0, 15, 0 | map, as in `minimum_snap_manager` |
 | `warmup_scans` | 10 | excluded from the summary |
 | `max_scans` | 0 | stop after N scans; 0 runs until Ctrl-C |
-| `report_every` | 50 | rolling report interval, scans |
+| `report_every` | 10 | rolling report interval, scans |
 | `time_frontier` | false | also time `get_unknown_frontier()` |
 | `record_path` | empty | write processed scans to a `.cvms` file |
 | `csv_path` | empty | per-scan timings |
+
+## Live demo (GPU, CPU, RViz in any combination)
+
+`launch/voxelmap_demo.launch.py` starts the Livox driver and `voxelmap_live`, which processes every
+scan as it arrives (10 Hz) and logs each implementation's `update_from_scan` time once a second.
+Needs ROS 2 and `~/livox_ws` sourced, and `build/voxelmap_live` built with CUDA for the GPU.
+
+```bash
+ros2 launch launch/voxelmap_demo.launch.py                       # GPU only, timings in the terminal
+ros2 launch launch/voxelmap_demo.launch.py rviz:=true            # + RViz on the Jetson
+ros2 launch launch/voxelmap_demo.launch.py cpu:=true rviz:=true  # GPU and CPU on the same scans + RViz
+ros2 launch launch/voxelmap_demo.launch.py gpu:=false cpu:=true  # CPU only
+```
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `gpu` / `cpu` | `true` / `false` | which implementations run on every scan; with both, each is timed separately on the same scan and their order alternates |
+| `rviz` | `false` | start RViz with `launch/voxelmap_demo.rviz` (implies `publish`) |
+| `publish` | same as `rviz` | publish `/voxelmap/{occupied,inflated,heat,hits}` (2 Hz) and a timing label (`/voxelmap/timing`), outside the timed region |
+| `driver` | `true` | also start the Livox driver; `false` if it is already running |
+| `memory_mode` | `explicit` | GPU memory mode (see above) |
+| `sensor_position_ned`, `sensor_rpy_deg` | `[0, 0, -1]`, `[0, 0, 0]` | static LiDAR pose |
+
+The map is published in a `ned` frame; a static transform hangs it under RViz's z-up `map` frame.
+RViz shows the LiDAR returns (grey), occupied voxels (red), the inflated region (translucent
+orange) and the heat field (coloured by value), with the current per-scan times as a label above.
+Walk in front of the LiDAR: you appear as occupied voxels with a halo, and the space clears as you
+move away.
+
+- RViz on the Jetson competes with the map for CPU and GPU and raises the live timings. To keep
+  them honest, run `publish:=true` on the Jetson and RViz on another machine on the same network
+  (same `ROS_DOMAIN_ID`): `rviz2 -d launch/voxelmap_demo.rviz`.
+- Running GPU and CPU together also shares the CPU; use it to compare visually, and take the
+  measured numbers from the replay benchmarks.
+- `voxelmap_live` itself takes the same parameters (`--ros-args -p gpu:=true -p cpu:=true ...`),
+  plus `publish_rate`, `publish_source` (`gpu`/`cpu`), `record_path`, `csv_path`, `max_scans`.
 
 ## Replaying a recording
 

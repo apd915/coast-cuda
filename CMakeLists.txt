@@ -142,10 +142,16 @@ endif()
 # ------------------------------------------------------------------------------------------
 find_package(rclcpp QUIET)
 find_package(sensor_msgs QUIET)
-if(rclcpp_FOUND AND sensor_msgs_FOUND)
+find_package(visualization_msgs QUIET)
+if(rclcpp_FOUND AND sensor_msgs_FOUND AND visualization_msgs_FOUND)
   add_executable(voxelmap_live live/voxelmap_live.cpp)
   target_link_libraries(voxelmap_live PRIVATE voxelmap_common rclcpp::rclcpp
-                        ${sensor_msgs_TARGETS})
+                        ${sensor_msgs_TARGETS} ${visualization_msgs_TARGETS})
+  # With CUDA, the node can run the GPU map too (parameter gpu:=true, the default).
+  if(TARGET coast_voxelmap_gpu)
+    target_link_libraries(voxelmap_live PRIVATE coast_voxelmap_gpu)
+    target_compile_definitions(voxelmap_live PRIVATE COAST_HAVE_GPU)
+  endif()
 else()
   message(STATUS "ROS 2 not found: skipping voxelmap_live "
                  "(source /opt/ros/jazzy/setup.bash and re-run CMake).")
