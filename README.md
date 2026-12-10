@@ -296,6 +296,8 @@ ros2 launch launch/voxelmap_demo.launch.py gpu:=false cpu:=true  # CPU only
 | `gpu` / `cpu` | `true` / `false` | which implementations run on every scan; with both, each is timed separately on the same scan and their order alternates |
 | `rviz` | `false` | start RViz with `launch/voxelmap_demo.rviz` (implies `publish`) |
 | `publish` | same as `rviz` | publish `/voxelmap/{occupied,inflated,heat,hits}` (2 Hz) and a timing label (`/voxelmap/timing`), outside the timed region |
+| `show` | `gpu` | whose map is published when both run: `gpu` or `cpu` (the label says which) |
+| `replay` | (none) | stream a `.cvms` recording as the LiDAR (10 Hz, looping, `tools/replay_lidar.py`) instead of starting the driver |
 | `driver` | `true` | also start the Livox driver; `false` if it is already running |
 | `memory_mode` | `explicit` | GPU memory mode (see above) |
 | `sensor_position_ned`, `sensor_rpy_deg` | `[0, 0, -1]`, `[0, 0, 0]` | static LiDAR pose |
@@ -308,6 +310,26 @@ aura; about 120 ms per scan on the GPU):
 ```bash
 ros2 launch launch/voxelmap_demo.launch.py rviz:=true resolution:=0.05 inflation:=0.045 heat:=0.05 window:=5.0
 ```
+
+Head-to-head on identical data: replay the same recording with each implementation on its own
+(no GPU involvement at all in the CPU run), then both together:
+
+```bash
+ros2 launch launch/voxelmap_demo.launch.py rviz:=true replay:=results/bench_room.cvms                       # GPU only
+ros2 launch launch/voxelmap_demo.launch.py rviz:=true replay:=results/bench_room.cvms gpu:=false cpu:=true  # CPU only
+ros2 launch launch/voxelmap_demo.launch.py rviz:=true replay:=results/bench_room.cvms cpu:=true             # both
+```
+
+Add the map-size arguments to any of them for the 5 cm view. Measured on `bench_room.cvms`
+(`jetson_clocks`):
+
+| Map | CPU | GPU | Speedup |
+|---|---|---|---|
+| 0.5 m (COAST defaults), live replay at 10 Hz | 10.9 ms | 5.0 ms | 2.2x |
+| 5 cm voxels, 4.5 cm inflation, 5 cm heat, 5 m window (`bench_*`) | 185 ms | 96 ms | 1.9x |
+
+At 5 cm the three GPU kernels take about 1 ms of the GPU version's ~100 ms; the rest is raycasting
+(41 ms), the KD-tree (24 ms) and converting results to the host sets (20 ms), all still on the CPU.
 
 Avoid radii that are exact multiples of the resolution (e.g. 0.05 with 0.05 voxels): COAST's
 box extents `to_index(centre +- reach)` then sit on a rounding edge and come out lopsided. The

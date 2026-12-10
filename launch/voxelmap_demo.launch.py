@@ -5,12 +5,17 @@
     ros2 launch launch/voxelmap_demo.launch.py cpu:=true             # GPU and CPU on the same scans
     ros2 launch launch/voxelmap_demo.launch.py gpu:=false cpu:=true  # CPU only
     ros2 launch launch/voxelmap_demo.launch.py publish:=true         # publish for RViz on another machine
+    ros2 launch launch/voxelmap_demo.launch.py rviz:=true replay:=results/bench_room.cvms   # recorded scans
 
 Arguments:
     gpu, cpu       which map implementations run on every scan (default: gpu only)
     rviz           start RViz with launch/voxelmap_demo.rviz (implies publish)
     publish        publish /voxelmap/* topics and the timing label (default: same as rviz)
+    show           whose map RViz shows when both run: gpu (default) or cpu
     driver         start the Livox driver too (default true; false if it already runs)
+    replay         path to a .cvms recording: stream it as the LiDAR (10 Hz, looping) instead of
+                   starting the driver, so separate runs (e.g. gpu-only, then cpu-only) see
+                   exactly the same scans. Relative paths are taken from the repository root.
     memory_mode    GPU memory mode: explicit | zerocopy | managed
     resolution, inflation, heat, window   map size, metres (default 0.5, 0.79, 1.0, 15 as in COAST);
                    RViz draws boxes of `resolution`. Fine example for a small room:
@@ -49,6 +54,7 @@ def generate_launch_description():
              '-p', ['gpu:=', arg('gpu')],
              '-p', ['cpu:=', arg('cpu')],
              '-p', ['publish:=', publish],
+             '-p', ['publish_source:=', arg('show')],
              '-p', ['memory_mode:=', arg('memory_mode')],
              '-p', ['sensor_position_ned:=', arg('sensor_position_ned')],
              '-p', ['sensor_rpy_deg:=', arg('sensor_rpy_deg')],
@@ -64,6 +70,8 @@ def generate_launch_description():
         DeclareLaunchArgument('cpu', default_value='false'),
         DeclareLaunchArgument('rviz', default_value='false'),
         DeclareLaunchArgument('publish', default_value=''),
+        DeclareLaunchArgument('show', default_value='gpu'),
+        DeclareLaunchArgument('replay', default_value=''),
         DeclareLaunchArgument('driver', default_value='true'),
         DeclareLaunchArgument('memory_mode', default_value='explicit'),
         DeclareLaunchArgument('sensor_position_ned', default_value='[0.0, 0.0, -1.0]'),
@@ -75,9 +83,12 @@ def generate_launch_description():
         DeclareLaunchArgument('window', default_value='15.0'),
         DeclareLaunchArgument('queue_depth', default_value='2'),
 
+        # The live LiDAR, unless a recording is replayed instead.
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(HERE, 'mid360_pointcloud.launch.py')),
-            condition=IfCondition(arg('driver'))),
+            condition=IfCondition(PythonExpression(
+                ["'", arg('driver'), "' == 'true' and '", arg('replay'), "' == ''"]))),
+        OpaqueFunction(function=start_replay),
 
         node,
 
@@ -103,3 +114,16 @@ def start_rviz(context):
     out.write(layout)
     out.close()
     return [Node(package='rviz2', executable='rviz2', name='rviz2', arguments=['-d', out.name])]
+
+
+def start_replay(context):
+    """tools/replay_lidar.py streaming the recording given as replay:=..., if any."""
+    path = LaunchConfiguration('replay').perform(context)
+    if not path:
+        return []
+    if not os.path.isabs(path):
+        path = os.path.join(REPO, path)
+    if not os.path.isfile(path):
+        raise RuntimeError(f'replay: {path} does not exist')
+    return [ExecuteProcess(cmd=['python3', os.path.join(REPO, 'tools', 'replay_lidar.py'), path],
+                           output='screen')]
