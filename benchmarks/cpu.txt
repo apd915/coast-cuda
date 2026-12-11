@@ -1,0 +1,6 @@
+[CPU] Loaded 300 scans from results/bench_open.cvms, 18308 points/scan avg
+
+[CPU] update_from_scan over 870 scans (3 pass(es), first 10 of each excluded):
+  mean 37.243 ms   median 37.554 ms   p95 40.704 ms   max 43.059 ms
+  throughput 0.49 M points/s
+Final map: 927 free, 1115 occupied, 7351 inflated, 3004 heat cells

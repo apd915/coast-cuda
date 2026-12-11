@@ -1,0 +1,5 @@
+date:    2026-12-10T18:19:29-07:00
+commit:  728b850
+power:   NV Power Mode: MAXN_SUPER
+cpu0:    1728000 / 1728000 kHz (min / max)
+gpu:     1020000000 / 1020000000 Hz (min / max)

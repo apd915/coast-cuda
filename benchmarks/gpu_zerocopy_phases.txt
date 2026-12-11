@@ -1,0 +1,26 @@
+[GPU] Orin, sm_87, 8 SMs, integrated (shared DRAM), canMapHostMemory 1, concurrentManagedAccess 0
+[GPU] memory mode: zerocopy
+[GPU] Loaded 300 scans from results/bench_open.cvms, 18308 points/scan avg
+
+[GPU] update_from_scan over 870 scans (3 pass(es), first 10 of each excluded):
+  mean 12.300 ms   median 12.111 ms   p95 14.382 ms   max 17.753 ms
+  throughput 1.49 M points/s
+Final map: 927 free, 1115 occupied, 7351 inflated, 3004 heat cells
+
+[GPU] per-phase times over 870 counted scans (mean/median/p95/max over the scans in which the phase ran):
+  phase                    kind       runs      mean    median       p95       max    ms/scan
+  1 raycast                Compute     870     6.839     6.862     7.387    10.383      6.839
+  2 mark returns           Compute     870     0.738     0.733     0.770     2.371      0.738
+  4ab pack                 Compute     870     0.019     0.018     0.024     0.122      0.019
+  4ab copy in + clear      Copy        870     0.355     0.274     0.621     1.539      0.355
+  4a inflate kernel        Compute     870     0.172     0.089     0.643     2.042      0.172
+  4b band kernel           Compute     870     0.235     0.188     0.588     2.290      0.235
+  4b heat kernel           Compute     870     0.215     0.160     0.577     2.076      0.215
+  4ab copy out             Copy        870     0.038     0.037     0.049     0.285      0.038
+  4a unpack                Compute     870     0.752     0.706     0.971     2.894      0.752
+  4b unpack                Compute     870     0.284     0.274     0.375     0.855      0.284
+  4c kd-tree               Compute     870     2.212     2.191     2.329     4.018      2.212
+  3 prune                  Compute      87     0.022     0.022     0.030     0.039      0.002
+  sum of phases                                                                11.861
+  update_from_scan                                                             12.300
+  outside any phase                                                             0.439

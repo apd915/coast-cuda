@@ -1,0 +1,22 @@
+  preprocess        mean 0.210  median 0.208  p95 0.217  max 0.479 ms
+
+=== Per-phase times, ms per scan (mean) ===
+  phase                               GPU        CPU   speedup
+  1 raycast                         6.742      6.733      1.0x
+  2 mark returns                    0.744      0.738      1.0x
+  3 prune                           0.002      0.003      1.0x
+  4a+4b inflation + heat            2.460     29.388     11.9x
+      4ab pack (GPU)                0.029          -
+      4ab copy in + clear (GPU)      0.511          -
+      4a inflate kernel (GPU)       0.152          -
+      4b band kernel (GPU)          0.218          -
+      4b heat kernel (GPU)          0.218          -
+      4ab copy out (GPU)            0.179          -
+      4a unpack (GPU)               0.848          -
+      4b unpack (GPU)               0.305          -
+      4a inflation (CPU)                -      4.382
+      4b heat (CPU)                     -     25.006
+  4c kd-tree                        2.234      2.133      1.0x
+  other (outside any phase)         0.941      0.026
+  update_from_scan total           13.124     39.020      3.0x
+  over 319 GPU 319 CPU scans; timers add a little overhead, take headline numbers with them off

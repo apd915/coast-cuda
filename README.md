@@ -430,6 +430,8 @@ the g++-compiled baseline (Eigen takes different code paths under nvcc), which m
 raycasting disagree with the CPU on about 40% of scans even before any GPU work. Keeping all
 CPU logic in a g++-compiled file removes that.
 
+Saved output of every benchmark, with a script to reproduce it, is in [`benchmarks/`](benchmarks/).
+
 Current results on `bench_open.cvms` (`sudo jetson_clocks`, 3 passes, 870 scans):
 
 | | CPU | GPU | Speedup |

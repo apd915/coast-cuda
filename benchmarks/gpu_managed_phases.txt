@@ -1,0 +1,26 @@
+[GPU] Orin, sm_87, 8 SMs, integrated (shared DRAM), canMapHostMemory 1, concurrentManagedAccess 0
+[GPU] memory mode: managed
+[GPU] Loaded 300 scans from results/bench_open.cvms, 18308 points/scan avg
+
+[GPU] update_from_scan over 870 scans (3 pass(es), first 10 of each excluded):
+  mean 12.616 ms   median 12.357 ms   p95 15.163 ms   max 19.054 ms
+  throughput 1.45 M points/s
+Final map: 927 free, 1115 occupied, 7351 inflated, 3004 heat cells
+
+[GPU] per-phase times over 870 counted scans (mean/median/p95/max over the scans in which the phase ran):
+  phase                    kind       runs      mean    median       p95       max    ms/scan
+  1 raycast                Compute     870     6.845     6.887     7.425     9.225      6.845
+  2 mark returns           Compute     870     0.736     0.732     0.768     2.480      0.736
+  4ab pack                 Compute     870     0.021     0.019     0.025     0.605      0.021
+  4ab copy in + clear      Copy        870     0.473     0.479     0.663     2.660      0.473
+  4a inflate kernel        Compute     870     0.245     0.155     0.682     2.378      0.245
+  4b band kernel           Compute     870     0.313     0.265     0.605     2.193      0.313
+  4b heat kernel           Compute     870     0.270     0.214     0.569     2.522      0.270
+  4ab copy out             Copy        870     0.043     0.042     0.058     0.141      0.043
+  4a unpack                Compute     870     0.757     0.701     1.073     2.240      0.757
+  4b unpack                Compute     870     0.289     0.274     0.383     2.039      0.289
+  4c kd-tree               Compute     870     2.213     2.194     2.315     4.900      2.213
+  3 prune                  Compute      87     0.023     0.022     0.034     0.038      0.002
+  sum of phases                                                                12.209
+  update_from_scan                                                             12.616
+  outside any phase                                                             0.407

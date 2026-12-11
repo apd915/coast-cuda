@@ -1,0 +1,8 @@
+[GPU] Orin, sm_87, 8 SMs, integrated (shared DRAM), canMapHostMemory 1, concurrentManagedAccess 0
+[GPU] memory mode: explicit
+[GPU] Loaded 300 scans from results/bench_open.cvms, 18308 points/scan avg
+
+[GPU] update_from_scan over 870 scans (3 pass(es), first 10 of each excluded):
+  mean 12.190 ms   median 12.078 ms   p95 14.272 ms   max 17.240 ms
+  throughput 1.50 M points/s
+Final map: 927 free, 1115 occupied, 7351 inflated, 3004 heat cells
