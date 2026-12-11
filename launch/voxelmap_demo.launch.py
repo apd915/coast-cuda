@@ -12,6 +12,7 @@ Arguments:
     rviz           start RViz with launch/voxelmap_demo.rviz (implies publish)
     publish        publish /voxelmap/* topics and the timing label (default: same as rviz)
     show           whose map RViz shows when both run: gpu (default) or cpu
+    phases         time each phase and print a CPU-vs-GPU table on Ctrl-C (default true)
     driver         start the Livox driver too (default true; false if it already runs)
     replay         path to a .cvms recording: stream it as the LiDAR (10 Hz, looping) instead of
                    starting the driver, so separate runs (e.g. gpu-only, then cpu-only) see
@@ -55,6 +56,7 @@ def generate_launch_description():
              '-p', ['cpu:=', arg('cpu')],
              '-p', ['publish:=', publish],
              '-p', ['publish_source:=', arg('show')],
+             '-p', ['phase_table:=', arg('phases')],
              '-p', ['memory_mode:=', arg('memory_mode')],
              '-p', ['sensor_position_ned:=', arg('sensor_position_ned')],
              '-p', ['sensor_rpy_deg:=', arg('sensor_rpy_deg')],
@@ -72,6 +74,7 @@ def generate_launch_description():
         DeclareLaunchArgument('publish', default_value=''),
         DeclareLaunchArgument('show', default_value='gpu'),
         DeclareLaunchArgument('replay', default_value=''),
+        DeclareLaunchArgument('phases', default_value='true'),
         DeclareLaunchArgument('driver', default_value='true'),
         DeclareLaunchArgument('memory_mode', default_value='explicit'),
         DeclareLaunchArgument('sensor_position_ned', default_value='[0.0, 0.0, -1.0]'),

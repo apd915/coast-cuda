@@ -115,17 +115,16 @@ if(COAST_USE_CUDA AND CMAKE_CUDA_COMPILER)
       "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/coast_gpu/include/eigen_safety_gpu.hpp>")
   endif()
 
-  # Phase timers for the GPU code (common/phase_timer.hpp: COAST_PHASE_START/STOP).
-  # With COAST_USE_HTK they record through libhtk and bench_gpu prints a per-phase summary;
-  # without it they compile to nothing.
+  # Phase timers (common/phase_timer.hpp: COAST_PHASE_START/STOP), off until enabled at run time
+  # (bench_gpu --phases, voxelmap_live phase_table:=true). With COAST_USE_HTK they also record
+  # through libhtk.
+  add_library(coast_phase_timer STATIC common/phase_timer.cpp)
+  target_include_directories(coast_phase_timer PUBLIC common)
+  target_link_libraries(coast_phase_timer PRIVATE CUDA::cudart)
+  target_compile_definitions(coast_phase_timer PRIVATE COAST_PHASE_CUDA_SYNC)
   if(COAST_USE_HTK)
-    add_library(coast_phase_timer STATIC common/phase_timer.cpp)
-    target_include_directories(coast_phase_timer PUBLIC common)
-    target_link_libraries(coast_phase_timer PUBLIC htk PRIVATE CUDA::cudart)
-    target_compile_definitions(coast_phase_timer PRIVATE COAST_PHASE_CUDA_SYNC)
-  else()
-    add_library(coast_phase_timer INTERFACE)
-    target_include_directories(coast_phase_timer INTERFACE common)
+    target_link_libraries(coast_phase_timer PUBLIC htk)
+    target_compile_definitions(coast_phase_timer PRIVATE COAST_PHASE_USE_HTK)
   endif()
   target_link_libraries(coast_voxelmap_gpu PUBLIC coast_phase_timer)
 

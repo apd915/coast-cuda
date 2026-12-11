@@ -17,6 +17,8 @@
 //   publish           publish the map + a timing label for RViz (topics under /voxelmap;
 //                     voxelmap/inflated is the halo only: inflated cells minus occupied ones)
 //   publish_rate      Hz, outside the timed region
+//   phase_table       time each phase and print a CPU-vs-GPU table on exit (CPU lane = the
+//                     instrumented copy of coast_cpu's code in coast_gpu, run in CPU mode)
 //
 // The sensor pose is STATIC (parameters), for a LiDAR sitting on the bench. On the vehicle,
 // lidar_preprocessor takes the pose from the state estimate instead.
@@ -26,10 +28,10 @@
 // the same live data.
 
 #include "grid_config.hpp"
-#include "phase_timer.hpp"
 #include "scan_io.hpp"
 #include "stats.hpp"
 #ifdef COAST_HAVE_GPU
+#include "phase_timer.hpp"
 #include "voxel_grid_gpu.hpp"
 #endif
 
@@ -122,6 +124,7 @@ struct Lane {
                       double res) const = 0;
 
     std::string name;
+    std::string breakdown;                 // last live per-phase line (phase_table:=true)
     std::vector<double> upd_ms, fr_ms;     // counted scans (past warm-up)
     double win_ms = 0.0;                   // rolling window for live reports
     int win_n = 0;
@@ -160,6 +163,9 @@ public:
         declare_parameter("gpu", true);
         declare_parameter("cpu", false);
         declare_parameter("memory_mode", "explicit");   // GPU: explicit | zerocopy | managed
+        // Time every phase (raycast, inflation, heat, KD-tree, ...) and print a CPU-vs-GPU table
+        // on exit. Timers add a little overhead; leave off for headline numbers.
+        declare_parameter("phase_table", false);
         // Visualisation (outside the timed region).
         declare_parameter("publish", false);
         declare_parameter("publish_rate", 2.0);         // Hz
@@ -214,6 +220,9 @@ public:
                        Eigen::AngleAxisd(rpy.x(), Eigen::Vector3d::UnitX())).toRotationMatrix();
 
         // ---- lanes ----
+#ifdef COAST_HAVE_GPU
+        coast_phase::set_enabled(get_parameter("phase_table").as_bool());
+#endif
         if (get_parameter("gpu").as_bool()) {
 #ifdef COAST_HAVE_GPU
             using GpuGrid = trajectory_planner::mapping::gpu::SparseVoxelGrid;
@@ -233,8 +242,16 @@ public:
 #endif
         }
         if (get_parameter("cpu").as_bool()) {
+#ifdef COAST_HAVE_GPU
+            // The instrumented copy in CPU mode: coast_cpu's code (bit-identical results) with
+            // phase timers; it never touches the GPU.
+            using CpuGrid = trajectory_planner::mapping::gpu::SparseVoxelGrid;
+            auto lane = std::make_unique<LaneImpl<CpuGrid>>(common::make_grid<CpuGrid>(g));
+            lane->grid.set_use_gpu(false);
+#else
             using CpuGrid = trajectory_planner::mapping::SparseVoxelGrid;
             auto lane = std::make_unique<LaneImpl<CpuGrid>>(common::make_grid<CpuGrid>(g));
+#endif
             lane->name = "CPU";
             lanes_.push_back(std::move(lane));
         }
@@ -329,12 +346,16 @@ private:
         for (std::size_t j = 0; j < n; ++j) {
             const std::size_t k = (n_scans_ + j) % n;   // alternate the order when both run
             Lane& lane = *lanes_[k];
+#ifdef COAST_HAVE_GPU
+            coast_phase::set_lane(lane.name);   // phase timers record under this lane
+#endif
             const auto t1 = Clock::now();
             lane.update(origin_, hits_);
             upd[k] = ms_since(t1);
             if (time_frontier_) fr[k] = lane.time_frontier();
-            // GPU phase timers (libhtk builds only): collect and reset after every scan.
-            coast_phase::after_scan(counted && lane.name == "GPU", upd[k]);
+#ifdef COAST_HAVE_GPU
+            coast_phase::after_scan(counted, upd[k]);
+#endif
         }
 
         // ---- Bookkeeping (not timed) -----------------------------------------------------
@@ -385,6 +406,22 @@ private:
                     "%.1f scans/s | map: %zu occupied, %zu inflated, %zu heat",
                     n_scans_, times.c_str(), win_pre_ / k, win_in_ / k, win_out_ / k, rate_,
                     first.num_raw(), first.num_inflated(), first.num_heat());
+#ifdef COAST_HAVE_GPU
+        if (coast_phase::enabled()) {   // live per-phase breakdown over the same window
+            for (const auto& l : lanes_) {
+                const auto b = coast_phase::take_window(l->name);
+                if (b.scans == 0) continue;
+                char line[200];
+                std::snprintf(line, sizeof line,
+                              "%s %6.1f ms = raycast %.1f + mark %.1f + infl+heat %.1f + kd-tree "
+                              "%.1f + other %.1f",
+                              l->name.c_str(), b.total, b.raycast, b.mark + b.prune, b.infl_heat,
+                              b.kd, b.other);
+                l->breakdown = line;
+                RCLCPP_INFO(get_logger(), "  %s", line);
+            }
+        }
+#endif
         win_in_ = win_out_ = 0;
         win_pre_ = 0.0;
     }
@@ -419,8 +456,12 @@ private:
         std::string text;
         char buf[96];
         for (const auto& l : lanes_) {
-            std::snprintf(buf, sizeof buf, "%s: %.1f ms/scan\n", l->name.c_str(), l->last_window_mean);
-            text += buf;
+            if (!l->breakdown.empty()) {
+                text += l->breakdown + "\n";
+            } else {
+                std::snprintf(buf, sizeof buf, "%s: %.1f ms/scan\n", l->name.c_str(), l->last_window_mean);
+                text += buf;
+            }
         }
         std::snprintf(buf, sizeof buf, "%.1f scans/s, showing %s map", rate_, publish_lane_->name.c_str());
         label.text = text + buf;
@@ -462,7 +503,9 @@ private:
                             l->name.c_str(), f.mean, f.median, f.p95);
             }
         }
-        coast_phase::report();   // per-phase GPU table, libhtk builds only
+#ifdef COAST_HAVE_GPU
+        coast_phase::report_comparison();   // phase_table:=true only
+#endif
     }
 
     // Parameters.
@@ -496,7 +539,9 @@ private:
 
 int main(int argc, char** argv) {
     rclcpp::init(argc, argv);
-    coast_phase::init(&argc, &argv);   // GPU phase timers, libhtk builds only
+#ifdef COAST_HAVE_GPU
+    coast_phase::init(&argc, &argv);   // libhtk's init in htk builds; nothing otherwise
+#endif
     try {
         auto node = std::make_shared<VoxelMapLive>();
         rclcpp::spin(node);

@@ -90,6 +90,12 @@ public:
     void set_memory_mode(MemoryMode m);
     MemoryMode memory_mode() const { return memory_mode_; }
 
+    /// true (default): inflation and heat run on the GPU. false: they run the original CPU code
+    /// (an exact copy of coast_cpu's, with phase timers), and the GPU is never touched. Lets one
+    /// instrumented class time both implementations phase by phase.
+    void set_use_gpu(bool on) { use_gpu_ = on; }
+    bool use_gpu() const { return use_gpu_; }
+
     /**
      * Incrementally updates the grid from a new set of obstacles.
      * Clears old data and repopulates, rebuilding the KD-tree.
@@ -400,6 +406,9 @@ private:
     /// Steps 4a + 4b on the GPU: fills occupied_voxels_inflated_, continuous_inflated_bounds_
     /// and heat_ from occupied_voxels_raw_. See voxel_grid_gpu.cu.
     void rebuild_on_gpu();
+    /// Steps 4a + 4b with coast_cpu's original code (voxel_grid_gpu.cpp).
+    void rebuild_on_cpu();
+    bool use_gpu_ = true;
     std::unique_ptr<GpuBuffers> gpu_;
     MemoryMode memory_mode_ = MemoryMode::Explicit;
 

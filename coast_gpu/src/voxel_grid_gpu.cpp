@@ -2,7 +2,7 @@
 // CPU-side logic of the GPU implementation, compiled by g++ like coast_cpu so it rounds
 // identically to the baseline (the same code compiled through nvcc does not: Eigen takes
 // different paths under nvcc). GPU code, kernels and GpuBuffers live in voxel_grid_gpu.cu.
-#include "phase_timer.hpp"   // COAST_PHASE_START/STOP: libhtk phase timers, no-ops without htk
+#include "phase_timer.hpp"   // COAST_PHASE_START/STOP: per-phase timers, off unless enabled
 #include <cstdlib>
 #include <cmath>
 #include <limits>
@@ -163,12 +163,85 @@ void SparseVoxelGrid::prune_to_window(const Eigen::Vector3d& sensor_origin) {
 }
 
 void SparseVoxelGrid::rebuild_derived_from_occupied() {
-    // 4a (inflated set + continuous bounds) and 4b (heat field) on the GPU: voxel_grid_gpu.cu.
-    rebuild_on_gpu();
+    // 4a (inflated set + continuous bounds) and 4b (heat field): on the GPU (voxel_grid_gpu.cu),
+    // or with the original CPU code when use_gpu_ is off.
+    if (use_gpu_) rebuild_on_gpu();
+    else rebuild_on_cpu();
 
     COAST_PHASE_START(Compute, "4c kd-tree");
     rebuild_kdtree();
     COAST_PHASE_STOP(Compute, "4c kd-tree");
+}
+
+void SparseVoxelGrid::rebuild_on_cpu() {
+    // coast_cpu's rebuild_derived_from_occupied() up to the KD-tree, unchanged except for the
+    // phase timers: the CPU reference the GPU path is compared against.
+    COAST_PHASE_START(Compute, "4a inflation");
+    occupied_voxels_inflated_.clear();
+    continuous_inflated_bounds_.clear();
+    continuous_inflated_bounds_.reserve(occupied_voxels_raw_.size());
+
+    const double half = voxel_resolution_ / 2.0;
+    for (const auto& idx : occupied_voxels_raw_) {
+        const Eigen::Vector3d c = to_center(idx);
+        const Eigen::Vector3d lo = c - Eigen::Vector3d::Constant(half + inflation_radius_);
+        const Eigen::Vector3d hi = c + Eigen::Vector3d::Constant(half + inflation_radius_);
+        continuous_inflated_bounds_.emplace_back(lo, hi);
+
+        const Eigen::Vector3i a = to_index(lo);
+        const Eigen::Vector3i b = to_index(hi);
+        for (int x = a.x(); x <= b.x(); ++x)
+            for (int y = a.y(); y <= b.y(); ++y)
+                for (int z = a.z(); z <= b.z(); ++z)
+                    occupied_voxels_inflated_.insert(Eigen::Vector3i(x, y, z));
+    }
+
+    COAST_PHASE_STOP(Compute, "4a inflation");
+
+    // Proximity field, stamped in the SAME pass so it costs one extra shell rather than a
+    // second sweep of the map. Only the cells between the inflated boundary and heat_radius_
+    // beyond it get an entry: anything closer is untraversable, anything further is free.
+    //
+    // Combined with max() rather than summed. Heat is "how close is the nearest obstacle",
+    // which is a property of the cell, not a tally of its neighbours -- adding contributions
+    // would make a cell between two distant trunks look worse than one grazing a single trunk,
+    // which is the opposite of what a clearance cost should say.
+    COAST_PHASE_START(Compute, "4b heat");
+    heat_.clear();
+    if (heat_radius_ > 0.0) {
+        const double halo = inflation_radius_ + heat_radius_;
+        for (const auto& idx : occupied_voxels_raw_) {
+            const Eigen::Vector3d c = to_center(idx);
+            const Eigen::Vector3i a = to_index(c - Eigen::Vector3d::Constant(half + halo));
+            const Eigen::Vector3i b = to_index(c + Eigen::Vector3d::Constant(half + halo));
+            for (int x = a.x(); x <= b.x(); ++x) {
+                for (int y = a.y(); y <= b.y(); ++y) {
+                    for (int z = a.z(); z <= b.z(); ++z) {
+                        const Eigen::Vector3i cell(x, y, z);
+                        // Inside the inflated set the cell is untraversable; no heat needed.
+                        if (occupied_voxels_inflated_.count(cell)) { continue; }
+                        // Measure from the INFLATED BOUNDARY, not the obstacle centre. The
+                        // inflated set is stamped as a box reaching (half + inflation_radius_)
+                        // from the centre, so subtracting inflation_radius_ alone leaves every
+                        // non-inflated cell already at d >= heat_radius_ and the field comes out
+                        // silently EMPTY -- the two measures have to share an origin.
+                        const double d = (to_center(cell) - c).norm()
+                                       - (half + inflation_radius_);
+                        if (d >= heat_radius_) { continue; }
+                        // Linear falloff, clamped to [0, 1]. Squared falloff was considered but
+                        // linear keeps the gradient non-zero right out to the rim, which is where
+                        // the search most needs a reason to pick the wider gap.
+                        const float h = static_cast<float>(
+                            std::max(0.0, std::min(1.0, 1.0 - d / heat_radius_)));
+                        auto it = heat_.find(cell);
+                        if (it == heat_.end()) { heat_.emplace(cell, h); }
+                        else if (h > it->second) { it->second = h; }
+                    }
+                }
+            }
+        }
+    }
+    COAST_PHASE_STOP(Compute, "4b heat");
 }
 
 void SparseVoxelGrid::raycast_mark_free(const Eigen::Vector3d& origin,

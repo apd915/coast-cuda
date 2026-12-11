@@ -6,8 +6,9 @@ ECEN 528 project.
 
 COAST's pipeline has three stages: **(1) voxel map** → (2) front end (A*, Safe Flight Corridors)
 → (3) min-snap QP. This repository contains only stage 1: taking a LiDAR scan plus sensor origin
-and producing the map the front end consumes. It currently holds the CPU baseline; the GPU
-implementation is to be added.
+and producing the map the front end consumes. It holds COAST's CPU implementation (`coast_cpu/`)
+and a GPU version (`coast_gpu/`) that runs inflation and the heat field as CUDA kernels, with
+maps bit-identical to the CPU's (see [GPU implementation](#gpu-implementation)).
 
 ## What stage 1 does per scan
 
@@ -298,6 +299,7 @@ ros2 launch launch/voxelmap_demo.launch.py gpu:=false cpu:=true  # CPU only
 | `publish` | same as `rviz` | publish `/voxelmap/{occupied,inflated,heat,hits}` (2 Hz) and a timing label (`/voxelmap/timing`), outside the timed region |
 | `show` | `gpu` | whose map is published when both run: `gpu` or `cpu` (the label says which) |
 | `replay` | (none) | stream a `.cvms` recording as the LiDAR (10 Hz, looping, `tools/replay_lidar.py`) instead of starting the driver |
+| `phases` | `true` | time every phase: a live breakdown per implementation every second (terminal and RViz label) and a CPU-vs-GPU table on Ctrl-C (the CPU lane is the instrumented copy of `coast_cpu`'s code in `coast_gpu`, run with `set_use_gpu(false)`: bit-identical results, and it never loads the GPU driver) |
 | `driver` | `true` | also start the Livox driver; `false` if it is already running |
 | `memory_mode` | `explicit` | GPU memory mode (see above) |
 | `sensor_position_ned`, `sensor_rpy_deg` | `[0, 0, -1]`, `[0, 0, 0]` | static LiDAR pose |
@@ -495,33 +497,27 @@ cmake --build build -j
 for m in explicit zerocopy managed; do ./build/bench_gpu results/bench_open.cvms --repeat 3 --mem $m; done
 ```
 
-### Per-phase timing (libhtk)
+### Per-phase timing
 
-`voxel_grid_gpu.cu` marks each step with `COAST_PHASE_START(kind, "name")` /
-`COAST_PHASE_STOP(kind, "name")` (`common/phase_timer.hpp`): `1 raycast`, `2 mark returns`,
-`3 prune`, `4a inflation`, `4b heat`, `4c kd-tree`. Add your own the same way, e.g.
-`COAST_PHASE_START(Copy, "copy in")` around a `cudaMemcpy`; kinds are htk's `Compute`, `Copy`,
-`GPU` and `Generic`.
+`coast_gpu` marks each step with `COAST_PHASE_START(kind, "name")` / `COAST_PHASE_STOP(kind, "name")`
+(`common/phase_timer.hpp`): `1 raycast`, `2 mark returns`, `3 prune`, `4c kd-tree`, and for 4a/4b
+either the GPU phases (`4ab pack`, `4ab copy in + clear`, `4a inflate kernel`, `4b band kernel`,
+`4b heat kernel`, `4ab copy out`, `4a unpack`, `4b unpack`) or, with `set_use_gpu(false)`, the
+original CPU code (`4a inflation`, `4b heat`). Kinds are htk's `Compute`, `Copy`, `GPU`, `Generic`.
 
-With `-DCOAST_USE_HTK=ON` the timers record through libhtk (`htkTimer_start` / `htkTimer_stop`)
-and `bench_gpu` prints a per-phase table after the usual summary: runs, mean, median, p95, max,
-ms per scan, their sum, and how much of `update_from_scan` falls outside every phase. Without
-the option the macros compile to nothing. Use a separate build directory, so the normal build
-stays free of timer overhead for headline numbers:
+The timers are off until enabled at run time (each macro then costs one branch):
 
 ```bash
-cmake -S . -B build-htk -DCOAST_USE_HTK=ON
-cmake --build build-htk --target bench_gpu -j2
-./build-htk/bench_gpu results/bench_open.cvms --repeat 3
+./build/bench_gpu results/bench_open.cvms --phases             # per-phase table after the summary
+ros2 launch launch/voxelmap_demo.launch.py replay:=results/bench_room.cvms cpu:=true   # table on Ctrl-C
 ```
 
-- Each START and STOP calls `cudaDeviceSynchronize()` before reading the clock, so a phase
-  holds exactly the GPU work launched inside it (a kernel launch returns before the kernel
-  runs). This also means phases never overlap, which is what a breakdown needs but not how a
-  tuned pipeline would run: take the end-to-end number from `build/`.
-- After every scan `bench_gpu` collects that scan's entries and clears htk's timer list.
-  libhtk's start walks the whole list, so a list left to grow over thousands of scans would
-  make each timer slower and partly land inside the measurement.
+They use `std::chrono`; in a `-DCOAST_USE_HTK=ON` build they also record through libhtk
+(`htkTimer_start` / `htkTimer_stop`), and `bench_gpu` there prints the table without `--phases`.
+Once GPU code has run, each START and STOP calls `cudaDeviceSynchronize()` first, so a phase holds
+exactly the GPU work launched inside it (phases never overlap; take end-to-end numbers with the
+timers off). libhtk's timer list is cleared after every scan, since its start walks the whole
+list.
 
 Compiling `voxel_grid_gpu.cu` with nvcc takes several minutes and a lot of memory on the Orin
 (Eigen and nanoflann are heavy for it); close other large programs if the build runs out of RAM.

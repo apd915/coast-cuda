@@ -9,8 +9,8 @@
 // --mem explicit|zerocopy|managed picks how per-scan input/output buffers are allocated
 // (MemoryMode in voxel_grid_gpu.hpp); the default is explicit (cudaMalloc + cudaMemcpy).
 //
-// Built with -DCOAST_USE_HTK=ON, it also prints a per-phase breakdown from the libhtk timers
-// placed in voxel_grid_gpu.cu (COAST_PHASE_START / COAST_PHASE_STOP, common/phase_timer.hpp).
+// --phases (always on in a -DCOAST_USE_HTK=ON build) also prints a per-phase breakdown from the
+// timers in coast_gpu (COAST_PHASE_START / COAST_PHASE_STOP, common/phase_timer.hpp).
 
 #include "phase_timer.hpp"
 #include "replay_bench.hpp"
@@ -38,6 +38,10 @@ int main(int argc, char** argv) {
     MemoryMode mode = MemoryMode::Explicit;
     std::vector<char*> args;
     for (int i = 0; i < argc; ++i) {
+        if (std::string(argv[i]) == "--phases") {
+            coast_phase::set_enabled(true);
+            continue;
+        }
         if (std::string(argv[i]) == "--mem") {
             if (i + 1 >= argc || !trajectory_planner::mapping::gpu::parse_memory_mode(argv[i + 1], mode)) {
                 std::fprintf(stderr, "bench_gpu: --mem takes explicit, zerocopy or managed\n");
@@ -54,7 +58,11 @@ int main(int argc, char** argv) {
                 trajectory_planner::mapping::gpu::gpu_device_summary().c_str(),
                 trajectory_planner::mapping::gpu::to_string(mode));
 
+#ifdef COAST_HAVE_HTK
+    coast_phase::set_enabled(true);   // libhtk build: per-phase table always on, as before
+#endif
     coast_phase::init(&n_args, &arg_v);
+    coast_phase::set_lane("GPU");
     const int rc = common::replay_main<trajectory_planner::mapping::gpu::SparseVoxelGrid>(
         n_args, arg_v, "GPU",
         [](std::size_t, bool counted, double update_ms) {

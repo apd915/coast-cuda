@@ -258,6 +258,7 @@ void SparseVoxelGrid::rebuild_on_gpu() {
     if (!gpu_) gpu_ = std::make_unique<GpuBuffers>();   // e.g. after being moved from
     GpuBuffers& g = *gpu_;
     const MemoryMode mode = memory_mode_;
+    coast_phase::enable_gpu_sync();   // phase timers now wait for GPU work before reading the clock
 
     const double half = voxel_resolution_ / 2.0;
     const double hpi = half + inflation_radius_;
